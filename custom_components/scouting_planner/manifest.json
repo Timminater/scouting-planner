@@ -1,0 +1,16 @@
+{
+  "domain": "scouting_planner",
+  "name": "Scouting Ruimteplanner",
+  "version": "0.3.0",
+  "config_flow": true,
+  "dependencies": [
+    "frontend",
+    "http",
+    "websocket_api"
+  ],
+  "iot_class": "calculated",
+  "codeowners": ["@Timminater"],
+  "documentation": "https://github.com/Timminater/scouting-planner",
+  "issue_tracker": "https://github.com/Timminater/scouting-planner/issues",
+  "requirements": []
+}

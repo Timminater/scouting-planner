@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+scouting_planner-*.zip
+migratie*.json
+migratie*.json.lock
+Verwarmingsanalyse Sjorring - technische bijlage*.txt

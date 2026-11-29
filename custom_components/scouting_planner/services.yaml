@@ -1,0 +1,28 @@
+extend:
+  name: Verleng met 30 minuten
+  description: Verleng een actieve boeking voor één ruimte. Gebruik de gegevens uit het actieve ruimteprogramma.
+  fields:
+    room:
+      required: true
+      example: "ruimte-id"
+      selector:
+        text:
+    id:
+      required: true
+      example: "boeking-id"
+      selector:
+        text:
+    key:
+      required: true
+      example: "2026-11-30"
+      selector:
+        text:
+    expected_end:
+      required: true
+      example: 1796072400
+      selector:
+        number:
+          mode: box
+          min: 0
+          max: 9999999999
+

@@ -1,0 +1,24 @@
+{
+  "options": {
+    "step": {
+      "init": {
+        "title": "Scouting Ruimteplanner",
+        "data": { "control": "Send target temperatures to linked thermostats" }
+      }
+    }
+  },
+  "config": {
+    "step": {
+      "user": {
+        "title": "Scouting Ruimteplanner",
+        "description": "Add rooms in the planner after setup.",
+        "data": {
+          "control": "Send target temperatures to linked thermostats"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "The planner is already configured."
+    }
+  }
+}
