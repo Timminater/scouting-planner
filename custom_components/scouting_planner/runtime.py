@@ -201,29 +201,34 @@ class Runtime:
         local = datetime.fromtimestamp(now, self.zone).date()
         lo = instant(datetime.combine(local, time()), self.zone)
         hi = instant(datetime.combine(local + DAY, time()), self.zone)
-        rows = events(self.data, lo, hi + 7 * 86400, self.zone)
-        # Also show the next booking when it lies beyond an otherwise empty week.
-        future = {}
-        for r, room in self.data["rooms"].items():
-            if room["archived"]:
+        # Five weeks cover four occurrences of an ordinary weekly recurrence.
+        scanned_through = instant(datetime.combine(local + 36 * DAY, time()), self.zone)
+        rows = events(self.data, lo, scanned_through, self.zone)
+        pending = {
+            r: [e for e in rows if r in e["rooms"] and e["start"] > now][:4]
+            for r, room in self.data["rooms"].items()
+            if not room["archived"]
+        }
+        # Future series boundaries and exceptions cover sparse schedules outside that window.
+        for start, end in windows(self.data, self.zone):
+            if all(len(slots) == 4 for slots in pending.values()):
+                break
+            end += 21 * 86400
+            if end <= scanned_through:
                 continue
+            for event in events(self.data, max(scanned_through, start), end, self.zone):
+                if event["start"] < scanned_through:
+                    continue
+                for room_id in event["rooms"].keys() & pending.keys():
+                    if len(pending[room_id]) < 4:
+                        pending[room_id].append(event)
+            scanned_through = end
+        future = {}
+        for r, upcoming in pending.items():
+            room = self.data["rooms"][r]
             slots = [e for e in rows if r in e["rooms"]]
             current = [e for e in slots if e["start"] <= now < e["ends"][r]]
-            nxt = next((e for e in slots if e["start"] > now), None)
-            if not nxt:
-                for a, b in windows(self.data, self.zone):
-                    if b <= now:
-                        continue
-                    nxt = next(
-                        (
-                            e
-                            for e in events(self.data, max(now, a), b, self.zone)
-                            if r in e["rooms"] and e["start"] > now
-                        ),
-                        None,
-                    )
-                    if nxt:
-                        break
+            nxt = upcoming[0] if upcoming else None
             preheat = nxt and nxt["start"] - now <= room["preheat"] * 60
             source = current[0] if current else nxt if preheat else None
             goal = source["rooms"][r] if source else room["idle"]
@@ -260,6 +265,27 @@ class Runtime:
             result["today_text"] = "\n".join(map(schedule_line, result["today"]))
             result["active_json"] = json.dumps(
                 result["active"], ensure_ascii=False, separators=(",", ":")
+            )
+            result["upcoming_json"] = json.dumps(
+                [
+                    {
+                        "time": (
+                            datetime.fromtimestamp(event["start"], self.zone).strftime(
+                                "%d-%m %H:%M"
+                            )
+                            + "-"
+                            + datetime.fromtimestamp(
+                                event["ends"][r], self.zone
+                            ).strftime("%H:%M")
+                        ),
+                        "title": " ".join(event["title"].split())
+                        if event["kind"] == "opkomst"
+                        else "Verhuur",
+                    }
+                    for event in upcoming
+                ],
+                ensure_ascii=False,
+                separators=(",", ":"),
             )
             result["next_text"] = (
                 (

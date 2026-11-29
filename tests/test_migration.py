@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta
 import importlib
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -407,6 +408,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             store.async_save.assert_awaited_once()
             self.assertFalse(runtime.control)
             hass.services.async_call.assert_not_awaited()
+            room_id = next(
+                key
+                for key, room in runtime.data["rooms"].items()
+                if room["climate"] == HEATERS[0]
+            )
+            upcoming = json.loads(runtime.status[room_id]["upcoming_json"])
+            self.assertEqual(len(upcoming), 4)
+            self.assertEqual(
+                [item["time"].split(" ")[0] for item in upcoming],
+                ["05-02", "12-02", "19-02", "26-02"],
+            )
             cutover = dict(
                 id=migration_id,
                 version=0,
@@ -434,6 +446,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await runtime.scheduler_migration("control", {"enabled": False}, "admin")
             self.assertFalse(runtime.control)
             self.assertEqual(len(runtime.data["series"]), 1)
+            other_room = next(
+                key
+                for key, room in runtime.data["rooms"].items()
+                if room["climate"] == HEATERS[1]
+            )
+            runtime.data = planner.change(
+                runtime.data,
+                "create",
+                {
+                    "title": "Particuliere naam",
+                    "kind": "verhuur",
+                    "start": "2027-07-01T14:00",
+                    "end": "2027-07-01T16:00",
+                    "rooms": {other_room: 18},
+                    "shared": False,
+                    "weekly": False,
+                },
+                "admin",
+                True,
+                int(now.timestamp()),
+                ZONE,
+            )
+            await runtime.tick(now)
+            self.assertEqual(
+                json.loads(runtime.status[other_room]["upcoming_json"]),
+                [{"time": "01-07 14:00-16:00", "title": "Verhuur"}],
+            )
 
 
 if __name__ == "__main__":

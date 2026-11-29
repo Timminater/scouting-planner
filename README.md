@@ -64,6 +64,7 @@ Voor iedere actieve ruimte verschijnt een sensor **Ruimteprogramma <naam>**. Zoe
 | --- | --- |
 | `target` en sensorstatus | Doel in °C en toestand basis, voorverwarmen of actief |
 | `today_text`, `next_text` | Tekst voor dagprogramma en eerstvolgende boeking |
+| `upcoming_json` | Maximaal vier volgende boekingen voor deze ruimte, inclusief datum en tijd. Beschikbaar vanaf 0.3.1. |
 | `active_json` | Actieve boekingen als JSON voor een ESPHome-tekstimport, met ID, oorspronkelijke datum, titel, begin, einde en doel |
 | `active`, `next`, `today` | Dezelfde programmaonderdelen als gestructureerde HA-attributen |
 | `control_error` | Eventuele fout bij het bereiken of instellen van de thermostaat |
