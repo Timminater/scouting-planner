@@ -1,6 +1,6 @@
 # Scouting Ruimteplanner
 
-Een lokale Home Assistant-integratie met een eigen reserveringskalender en een Nederlandstalige Lovelace-kaart. De integratie bewaart de ruimtes, boekingen, uitzonderingen, verlengingen en gebruikersrollen in Home Assistants versiegebonden opslag. De kaart en de ruimteprogramma’s lezen dezelfde kalender. De planner gebruikt de tijdzone van de HA-installatie.
+Een lokale Home Assistant-integratie met een eigen reserveringskalender en een Nederlandstalige Lovelace-kaart. De integratie bewaart de ruimtes, boekingen, uitzonderingen en verlengingen in Home Assistants versiegebonden opslag. De kaart en de ruimteprogramma’s lezen dezelfde kalender. De planner gebruikt de tijdzone van de HA-installatie.
 
 ## Installeren via HACS
 
@@ -13,7 +13,26 @@ De integratie en de Lovelace-kaart worden samen geïnstalleerd. Onderstaande sta
 
 ```yaml
 type: custom:scouting-ruimteplanner
+# Optioneel:
+title: Ruimteplanner        # kop van de kaart
+view: week                  # day, week of month bij openen
+rooms: [Grote zaal, Keuken] # alleen deze ruimtes tonen (naam of ID)
 ```
+
+In een dashboard met secties neemt de kaart automatisch de volle breedte.
+
+### Wat is er nieuw in 0.4.0
+
+- **Popups** voor boekingen, wijzigingen, bevestigingen en ruimtebeheer in plaats van tekst onder het rooster. Op een telefoon openen ze schermvullend.
+- **Maandweergave** naast dag en week. Klik op een dag om naar de dagweergave te gaan.
+- **Klik in een lege cel** of op de tijdlijn om een boeking te starten met ruimte, dag en tijd al ingevuld. Tijdens het invullen controleert de kaart direct of de boeking past.
+- **Live bijgewerkt**: wijzigingen vanaf een ander apparaat of een wanddisplay verschijnen meteen. Na middernacht springt de kaart vanzelf naar de nieuwe dag.
+- **Thema en mobiel**: de kaart volgt het HA-thema, ook donker, en toont op smalle schermen een agenda-lijst.
+- **Geen rollen meer**: iedere Home Assistant-gebruiker beheert de planning. Alleen gebouwbeheerders hebben een HA-account; gebruikers van het gebouw bedienen de wanddisplays.
+- **Thermostaat**: de planner stuurt alleen bij een overgang (start, einde, voorverwarmen, einde van een overlap of een wijziging van de planning). Een temperatuur die iemand op het wanddisplay instelt, blijft tot de volgende overgang staan.
+- **Delen** kan nu ook bij verschillende temperaturen; zie de overlapregel hieronder.
+- **Verlengen** kan tot twaalf uur na de geplande eindtijd.
+- De conflictcontrole kijkt alleen nog naar vandaag en later, zodat een lange historie de planner niet vertraagt.
 
 ### Updates en overstappen vanaf 0.1.0
 
@@ -33,28 +52,31 @@ Verhoog voor elke release het veld `version` in `custom_components/scouting_plan
 
 ## Eerste gebruik
 
-1. Open op de kaart **Ruimtes en toegang → Ruimte toevoegen**. Geef de ruimte een naam en een basistemperatuur. De voorverwarmtijd is standaard nul minuten.
-2. Kies **Nieuwe boeking**. Een opkomst staat standaard op wekelijks, verhuur op eenmalig. Selecteer de ruimtes en voor elke ruimte een temperatuur. **Controleer overlap** laat zien of de boeking past en welke ruimte gedeeld wordt.
-3. Klik in de dag- of weekgids op een boeking om één datum te verplaatsen, de reeks vanaf die datum te wijzigen of de reeks te stoppen.
+1. Kies op de kaart **Ruimtes → Ruimte toevoegen**. Geef de ruimte een naam, een basistemperatuur en eventueel een thermostaat en voorverwarmtijd.
+2. Kies **Nieuwe boeking** of klik in een lege cel van het rooster. Een opkomst staat standaard op wekelijks, verhuur op eenmalig. Vink de ruimtes aan en kies per ruimte een temperatuur. Onderin de popup zie je direct of de boeking past.
+3. Klik op een boeking voor de details. Daar kun je één datum of de reeks vanaf die datum wijzigen of afzeggen, en een lopende boeking per ruimte met 30 minuten verlengen of vrijgeven.
 
 Via **Instellingen → Apparaten & diensten → Scouting Ruimteplanner → Configureren** kun je wisselen tussen simulatie en thermostaatbesturing. Dezelfde kalender blijft in gebruik.
 
 ## Ruimtebeheer
 
-- Een beheerder kan ruimtes toevoegen, hernoemen, buiten gebruik stellen en herstellen. Iedere ruimte heeft een eigen vaste ID, basistemperatuur, optionele thermostaat en voorverwarmtijd.
+- Iedere ruimte heeft een eigen vaste ID, basistemperatuur, optionele thermostaat en voorverwarmtijd. Een thermostaat kan aan één ruimte gekoppeld zijn.
 - Een naamswijziging werkt door in de planner en het ruimteprogramma. Hetzelfde programma blijft aan dezelfde ID gekoppeld.
-- Een ruimte met lopende of toekomstige boekingen kan pas buiten gebruik zodra de boekingen verplaatst, afgezegd of beëindigd zijn. Bij een wekelijkse reeks kan dat met **Reeks vanaf hier stoppen**. Dit geldt ook voor toekomstige, afzonderlijk verplaatste opkomsten.
-- Een buiten gebruik gestelde ruimte verdwijnt uit nieuwe boekingen. De gids toont haar nog op dagen waarop ze geboekt was. **Herstellen** gebruikt dezelfde ID. Daardoor blijft de historie één geheel.
-- Voor een HA-beheerder is ruimtebeheer direct beschikbaar. Onder **Toegang** kan die beheerder per HA-gebruikers-ID de rol **Leiding**, **Verhuur** of **Alleen kijken** instellen. Leiding beheert de eigen opkomsten. Verhuur kan reserveren en voor een lopende eigen reservering verlenging aanvragen. Een beheerder beslist over die aanvraag in het boekingsdetail. De eigenaar is het HA-account dat de boeking maakt.
+- Een ruimte met lopende of toekomstige boekingen kan pas buiten gebruik zodra de boekingen verplaatst, afgezegd of beëindigd zijn. Bij een wekelijkse reeks kan dat met **Afzeggen → Reeks vanaf hier stoppen**.
+- Een buiten gebruik gestelde ruimte verdwijnt uit nieuwe boekingen. De planner toont haar nog op dagen waarop ze geboekt was. **Herstellen** gebruikt dezelfde ID, zodat de historie één geheel blijft.
+- Iedere Home Assistant-gebruiker kan plannen en ruimtes beheren. De kaart toont per boeking wie haar heeft aangemaakt.
 
 ## Boekings- en verwarmingsregels
 
-- Een multi-ruimteboeking wordt in één keer gecontroleerd en opgeslagen. Twee activiteiten kunnen dezelfde ruimte tegelijk gebruiken als beide delen toestaan en voor die ruimte dezelfde temperatuur vragen. Aansluitende boekingen mogen elk een eigen temperatuur hebben.
-- Een wekelijkse reeks heeft een optionele, inclusieve einddatum. Een uitzondering hoort bij de oorspronkelijke week, ook als de opkomst naar een andere dag verhuist. Bij een wijziging vanaf een datum blijven eerdere weken en afzonderlijke uitzonderingen in latere weken behouden.
+- Een multi-ruimteboeking wordt in één keer gecontroleerd en opgeslagen. Twee activiteiten kunnen dezelfde ruimte tegelijk gebruiken als bij beide **Delen toegestaan** aan staat. De temperaturen mogen verschillen.
+- Een wekelijkse reeks heeft een optionele, inclusieve einddatum, die je bij **Wijzigen → deze en volgende weken** kunt aanpassen. Een uitzondering hoort bij de oorspronkelijke week, ook als de opkomst naar een andere dag verhuist. Bij een wijziging vanaf een datum blijven eerdere weken en afzonderlijke uitzonderingen in latere weken behouden. Een wekelijkse activiteit duurt korter dan een week.
 - Terugkerende activiteiten blijven op dezelfde lokale kloktijd bij zomer- en wintertijd. Een opkomst waarvan de start- of eindtijd in het ontbrekende voorjaarsuur valt wordt die week overgeslagen. Bij de dubbele tijd in het najaar geldt het eerste voorkomen.
-- De doeltemperatuur komt uit de actieve boeking, vervolgens uit de eerstvolgende boeking binnen de ingestelde voorverwarmtijd en anders uit de basisstand. Bij opslaan, bij het laden en op de hele minuut rekent HA opnieuw. De planner schrijft alleen de doeltemperatuur van een gekoppelde thermostaat wanneer aansturing bij de installatie is ingeschakeld.
-- Met **Verleng met 30 min** verschuift uitsluitend de eindtijd van de gekozen activiteit in de gekozen ruimte. Elke stap toetst overlap en de grens van twaalf uur vanaf de oorspronkelijke start. De knop **Geef ruimte vrij** beëindigt het gebruik voor één ruimte. Een herhaalde aanvraag met dezelfde oude eindtijd kan geen tweede verlenging veroorzaken.
-- De server controleert de boekingsrechten, de revisie van de planning en overlap. Controle en opslag gebeuren onder hetzelfde slot. Bij een melding over een tussentijdse wijziging sluit je het formulier, open je de bijgewerkte boeking en pas je de wijziging opnieuw toe.
+- **Doeltemperatuur.** Bij één actieve boeking geldt haar temperatuur, vóór de start al tijdens de voorverwarmtijd. Zonder boeking geldt de basistemperatuur.
+- **Overlap.** Komt er een tweede groep bij terwijl de ruimte al in gebruik is, dan blijft de thermostaat staan zoals hij staat, ook als iemand de temperatuur met de hand heeft verhoogd. Zodra de overlap voorbij is, gaat de ruimte naar de temperatuur van de boeking die doorloopt. Starten twee boekingen tegelijk, dan geldt de hoogste temperatuur.
+- **Handmatig bijstellen.** De planner schrijft alleen bij een overgang: start of einde van een boeking, begin van het voorverwarmen, einde van een overlap of een wijziging in de planning. Daartussen blijft een temperatuur die op het wanddisplay is ingesteld staan, ook na een herstart van HA. De waarde wordt afgerond op de stapgrootte en grenzen van de thermostaat. Mislukt het instellen, dan probeert de planner het elke minuut opnieuw en toont de kaart een waarschuwing bij de ruimte.
+- De planner schrijft alleen naar een gekoppelde thermostaat wanneer aansturing bij de installatie is ingeschakeld. Schakel je van simulatie naar aansturing, dan zet de planner alle thermostaten één keer op het actuele programma.
+- Met **+30 min** verschuift uitsluitend de eindtijd van de gekozen activiteit in de gekozen ruimte, tot maximaal twaalf uur na de geplande eindtijd. Elke stap toetst overlap. **Vrijgeven** beëindigt het gebruik voor één ruimte. Een herhaalde aanvraag met dezelfde oude eindtijd kan geen tweede verlenging veroorzaken.
+- De server controleert de planning en overlap onder één slot. Is een boeking intussen gewijzigd, bijvoorbeeld verlengd via een wanddisplay, dan meldt de kaart dat en kun je na controle opnieuw opslaan zonder je invoer te verliezen.
 
 ## Koppeling met de wanddisplays
 
@@ -62,10 +84,10 @@ Voor iedere actieve ruimte verschijnt een sensor **Ruimteprogramma <naam>**. Zoe
 
 | Attribuut | Gebruik |
 | --- | --- |
-| `target` en sensorstatus | Doel in °C en toestand basis, voorverwarmen of actief |
+| `target` en sensorstatus | Doel in °C en toestand basis, voorverwarmen of actief. Tijdens een overlap is dit de temperatuur die op de thermostaat staat. |
 | `today_text`, `next_text` | Tekst voor dagprogramma en eerstvolgende boeking |
 | `upcoming_json` | Maximaal vier volgende boekingen voor deze ruimte, inclusief datum en tijd. Beschikbaar vanaf 0.3.1. |
-| `active_json` | Actieve boekingen als JSON voor een ESPHome-tekstimport, met ID, oorspronkelijke datum, titel, begin, einde en doel |
+| `active_json` | Actieve boekingen als JSON voor een ESPHome-tekstimport, met ID, oorspronkelijke datum, titel, begin, einde, geplande eindtijd (`planned_end`, vanaf 0.4.0) en doel |
 | `active`, `next`, `today` | Dezelfde programmaonderdelen als gestructureerde HA-attributen |
 | `control_error` | Eventuele fout bij het bereiken of instellen van de thermostaat |
 
@@ -84,10 +106,10 @@ Gebruik na een druk de teruggelezen eindtijd als bevestiging. Bij verbindingsver
 
 ## Tests voor ontwikkelaars
 
-De bronmap bevat elf kalendertests. Die draaien met Python en IANA-tijdzonedata. Op Windows kan hiervoor het Python-pakket `tzdata` nodig zijn.
+De map `tests` bevat tests voor de kalender, de thermostaatsturing, de runtime en de Scheduler-migratie. Ze draaien met Python en IANA-tijdzonedata, zonder Home Assistant-installatie. Op Windows kan hiervoor het Python-pakket `tzdata` nodig zijn.
 
 ```powershell
-py -3.13 -m unittest discover -s tests -p test_calendar.py -v
+py -3.13 -m unittest discover -s tests -v
 ```
 
 De integratie en kaart zijn eerder functioneel getest op Home Assistant Core 2026.11.3.

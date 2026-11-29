@@ -49,7 +49,7 @@ def stage_import(data, migration_id, rooms, bookings, user, now, zone):
             room_id = None
         old_ids = candidate["rooms"].keys()
         candidate = change(
-            candidate, "room", {**room, "id": room_id}, user, True, now, zone
+            candidate, "room", {**room, "id": room_id}, user, now, zone
         )
         if room_id is None:
             room_id = next(iter(candidate["rooms"].keys() - old_ids))
@@ -77,7 +77,7 @@ def stage_import(data, migration_id, rooms, bookings, user, now, zone):
             baseline[key] = original["series"]
             continue
         old_ids = candidate["series"].keys()
-        candidate = change(candidate, "create", spec, owner, True, now, zone)
+        candidate = change(candidate, "create", spec, owner, now, zone)
         new_id = next(iter(candidate["series"].keys() - old_ids))
         series = candidate["series"].pop(new_id)
         series["id"] = identity

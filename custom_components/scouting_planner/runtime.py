@@ -3,9 +3,11 @@ import json
 import logging
 from datetime import datetime, time
 
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .control import clamp, step
 from .migration import fingerprint, planning_delta, stage_import
 from .planner import (
     DAY,
@@ -16,11 +18,13 @@ from .planner import (
     initial,
     instant,
     require,
+    revision,
     windows,
 )
 
 DOMAIN = "scouting_planner"
 SIGNAL = DOMAIN + "_update"
+WRITE_TIMEOUT = 20
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -30,49 +34,58 @@ class Runtime:
         self.entry = entry
         self.zone = zone
         self.store = Store(hass, 1, DOMAIN + "." + entry.entry_id)
+        # Last applied program segment per room, kept across restarts so a restart
+        # does not overwrite a temperature someone set on the wall display.
+        self.control_store = Store(hass, 1, DOMAIN + "." + entry.entry_id + ".control")
         self.lock = asyncio.Lock()
+        self.control_lock = asyncio.Lock()
         self.data = initial()
         self.status = {}
+        self.control_state = {}
+        self._control_active = None
+        self._errors = {}
+        self._warned = {}
 
     @property
     def control(self):
         return self.entry.options.get("control", self.entry.data.get("control", False))
 
-    def view(self, start, days, user, admin):
-        if days not in (1, 7):
-            raise Invalid("Kies een dag of week.")
+    def summary(self):
+        """Small payload for live subscribers: plan revision and room states."""
+        return {
+            "version": self.data["version"],
+            "status": {
+                r: {
+                    "target": s["target"],
+                    "mode": s["mode"],
+                    "error": s.get("control_error"),
+                }
+                for r, s in self.status.items()
+            },
+        }
+
+    def view(self, start, days, names=None):
+        require(type(days) is int and 1 <= days <= 42, "Kies 1 tot 42 dagen.")
         first = day(start)
         lo = instant(datetime.combine(first, time()), self.zone)
         hi = instant(datetime.combine(first + days * DAY, time()), self.zone)
-        role = "coord" if admin else self.data["roles"].get(user, "viewer")
         rows = events(self.data, lo, hi, self.zone)
+        revs = {}
         for e in rows:
-            e["mine"] = e.pop("owner") == user
-            if not admin and (role in ("viewer", "tenant") and not e["mine"]):
-                e["title"] = "Bezet"
-            if not admin and not e["mine"]:
-                e["requests"] = []
+            if e["id"] not in revs:
+                revs[e["id"]] = revision(self.data["series"][e["id"]])
+            e["rev"] = revs[e["id"]]
+            e["owner_name"] = (names or {}).get(e.pop("owner"), "")
         return dict(
-            rooms={
-                r: {k: v for k, v in room.items() if admin or k != "climate"}
-                for r, room in self.data["rooms"].items()
-            },
+            rooms=self.data["rooms"],
             events=rows,
-            role=role,
-            roles=self.data["roles"] if admin else {},
-            version=self.data["version"],
             timezone=str(self.zone),
             control=self.control,
+            **self.summary(),  # version and room status
         )
 
-    async def mutate(
-        self, action, payload, user, admin, version=None, panel=False, preview=False
-    ):
+    async def mutate(self, action, payload, user, panel=False, preview=False):
         async with self.lock:
-            if version is not None and self.data["version"] != version:
-                raise Invalid(
-                    "De planning is intussen gewijzigd. Vernieuw en probeer opnieuw."
-                )
             now = int(dt_util.utcnow().timestamp())
             shared_rooms = set() if preview else None
             candidate = change(
@@ -80,7 +93,6 @@ class Runtime:
                 action,
                 payload,
                 user,
-                admin,
                 now,
                 self.zone,
                 panel,
@@ -90,13 +102,17 @@ class Runtime:
                 return {"shared_rooms": sorted(shared_rooms)}
             await self.store.async_save(candidate)
             self.data = candidate
-            await self._refresh(now)
+            writes = self._refresh(now)
+        await self._apply(writes)
+        return {"version": self.data["version"]}
 
     async def tick(self, stamp):
         async with self.lock:
-            await self._refresh(int(stamp.timestamp()))
+            writes = self._refresh(int(stamp.timestamp()))
+        await self._apply(writes)
 
     async def scheduler_migration(self, operation, payload, user):
+        writes = []
         async with self.lock:
             now = int(dt_util.utcnow().timestamp())
             if operation == "import":
@@ -125,7 +141,7 @@ class Runtime:
                         )
                     await self.store.async_save(candidate)
                     self.data = candidate
-                    await self._refresh(now)
+                    self._refresh(now)
                 return {"import": record, "version": self.data["version"]}
             if operation == "delta":
                 return planning_delta(self.data, payload["baseline"], now, self.zone)
@@ -137,33 +153,33 @@ class Runtime:
                         payload["version"] == self.data["version"],
                         "De planning is intussen gewijzigd.",
                     )
-                    await self._refresh(now, apply_control=False)
+                    self._refresh(now)
                     self._check_cutover(payload)
                 if self.control != enabled:
                     self.hass.config_entries.async_update_entry(
                         self.entry, options={**self.entry.options, "control": enabled}
                     )
-                await self._refresh(now)
+                writes = self._refresh(now)
             elif operation != "status":
                 raise Invalid("Onbekende migratieactie.")
-            bindings = {
-                room_id: room["climate"]
-                for room_id, room in self.data["rooms"].items()
-                if not room["archived"] and room["climate"]
-            }
-            return {
-                "entry_id": self.entry.entry_id,
-                "timezone": str(self.zone),
-                "version": self.data["version"],
-                "control": self.control,
-                "bindings": bindings,
-                "rooms": self.status,
-                "imports": self.data.get("scheduler_imports", {}),
-                "series": {
-                    key: fingerprint(value)
-                    for key, value in self.data["series"].items()
-                },
-            }
+        await self._apply(writes)
+        bindings = {
+            room_id: room["climate"]
+            for room_id, room in self.data["rooms"].items()
+            if not room["archived"] and room["climate"]
+        }
+        return {
+            "entry_id": self.entry.entry_id,
+            "timezone": str(self.zone),
+            "version": self.data["version"],
+            "control": self.control,
+            "bindings": bindings,
+            "rooms": self.status,
+            "imports": self.data.get("scheduler_imports", {}),
+            "series": {
+                key: fingerprint(value) for key, value in self.data["series"].items()
+            },
+        }
 
     def _check_cutover(self, payload):
         record = self.data.get("scheduler_imports", {}).get(payload["id"])
@@ -197,7 +213,16 @@ class Runtime:
                 f"Scheduler-schakelaar {entity_id} staat niet uit.",
             )
 
-    async def _refresh(self, now, apply_control=True):
+    def _refresh(self, now):
+        """Recompute room programs and publish them. Returns pending thermostat writes.
+
+        Runs under ``self.lock`` and never waits on a thermostat; ``_apply`` does that.
+        """
+        control = self.control
+        if control and not self._control_active:
+            # Switching from simulation to control applies every current program once.
+            self.control_state = {}
+        self._control_active = control
         local = datetime.fromtimestamp(now, self.zone).date()
         lo = instant(datetime.combine(local, time()), self.zone)
         hi = instant(datetime.combine(local + DAY, time()), self.zone)
@@ -223,15 +248,36 @@ class Runtime:
                     if len(pending[room_id]) < 4:
                         pending[room_id].append(event)
             scanned_through = end
-        future = {}
+        future, writes = {}, []
         for r, upcoming in pending.items():
             room = self.data["rooms"][r]
             slots = [e for e in rows if r in e["rooms"]]
             current = [e for e in slots if e["start"] <= now < e["ends"][r]]
             nxt = upcoming[0] if upcoming else None
-            preheat = nxt and nxt["start"] - now <= room["preheat"] * 60
-            source = current[0] if current else nxt if preheat else None
-            goal = source["rooms"][r] if source else room["idle"]
+            preheat = bool(nxt) and nxt["start"] - now <= room["preheat"] * 60
+            state, value = step(
+                self.control_state.get(r),
+                [{"ref": e["id"] + "/" + e["key"], "goal": e["rooms"][r]} for e in current],
+                {"ref": nxt["id"] + "/" + nxt["key"], "goal": nxt["rooms"][r]}
+                if preheat
+                else None,
+                room["idle"],
+            )
+            entity = room["climate"]
+            if value is not None and control and entity:
+                writes.append((r, entity, value, state))
+            else:
+                self.control_state[r] = state
+                if not (control and entity):
+                    self._errors.pop(r, None)
+            goal = state["goal"]
+            if len(current) > 1 and control and entity:
+                # During an overlap the thermostat keeps what is set, possibly by hand.
+                live = self.hass.states.get(entity)
+                if live is not None and isinstance(
+                    live.attributes.get("temperature"), (int, float)
+                ):
+                    goal = live.attributes["temperature"]
 
             def slot(e):
                 # Wall entities expose booking type, never a private rental title.
@@ -243,6 +289,7 @@ class Runtime:
                     title=title,
                     start=e["start"],
                     end=e["ends"][r],
+                    planned_end=e["end"],
                     goal=e["rooms"][r],
                 )
 
@@ -295,24 +342,56 @@ class Runtime:
                 if nxt
                 else ""
             )
-            entity = room["climate"]
-            if apply_control and self.control and entity:
-                state = self.hass.states.get(entity)
-                if state is None or state.state in ("unknown", "unavailable"):
-                    result["control_error"] = "Thermostaat onbereikbaar"
-                elif state.attributes.get("temperature") != goal:
-                    try:
-                        await self.hass.services.async_call(
-                            "climate",
-                            "set_temperature",
-                            {"entity_id": entity, "temperature": goal},
-                            blocking=True,
-                        )
-                    except Exception as err:
-                        _LOGGER.warning("Instellen van %s mislukt: %s", entity, err)
-                        result["control_error"] = "Instellen mislukt"
+            if r in self._errors:
+                result["control_error"] = self._errors[r]
             future[r] = result
         self.status = future
-        from homeassistant.helpers.dispatcher import async_dispatcher_send
-
         async_dispatcher_send(self.hass, SIGNAL)
+        return writes
+
+    async def _apply(self, writes):
+        """Send pending setpoints outside the planning lock, in parallel."""
+        if not writes:
+            return
+        async with self.control_lock:
+            await asyncio.gather(*(self._write(*write) for write in writes))
+        self.control_store.async_delay_save(lambda: self.control_state, 5)
+        async_dispatcher_send(self.hass, SIGNAL)
+
+    async def _write(self, r, entity, value, state):
+        live = self.hass.states.get(entity)
+        if live is None or live.state in ("unknown", "unavailable"):
+            self._fail(r, state, "Thermostaat onbereikbaar")
+            return
+        value = clamp(value, live.attributes)
+        if live.attributes.get("temperature") != value:
+            try:
+                async with asyncio.timeout(WRITE_TIMEOUT):
+                    await self.hass.services.async_call(
+                        "climate",
+                        "set_temperature",
+                        {"entity_id": entity, "temperature": value},
+                        blocking=True,
+                    )
+            except Exception as err:  # noqa: BLE001 - any integration error is reported per room
+                self._fail(r, state, "Instellen mislukt", err)
+                return
+        # Only a confirmed write completes the segment; failures retry every minute.
+        self.control_state[r] = state
+        self._errors.pop(r, None)
+        self._warned.pop(r, None)
+        if r in self.status:
+            self.status[r].pop("control_error", None)
+
+    def _fail(self, r, state, message, err=None):
+        self._errors[r] = message
+        if r in self.status:
+            self.status[r]["control_error"] = message
+        if self._warned.get(r) != state["seg"]:
+            self._warned[r] = state["seg"]
+            _LOGGER.warning(
+                "%s voor %s: %s",
+                message,
+                self.data["rooms"].get(r, {}).get("name", r),
+                err or "geen verbinding",
+            )

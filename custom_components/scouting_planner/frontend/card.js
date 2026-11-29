@@ -1,693 +1,1250 @@
-// Lovelace resource. Calendar dates are interpreted in the installation's time zone.
-const encode = (value) =>
-  String(value ?? "").replace(
-    /[&<>"']/g,
-    (c) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-        c
-      ],
-  );
-const addDays = (day, n) => {
-  const value = new Date(day + "T12:00:00Z");
-  value.setUTCDate(value.getUTCDate() + n);
-  return value.toISOString().slice(0, 10);
+// Scouting Ruimteplanner – Lovelace-kaart (vanilla JS, geen buildstap).
+// Alle tijden staan in de tijdzone van de Home Assistant-installatie.
+
+const TAG = "scouting-ruimteplanner";
+
+// ---------- HTML met automatische escaping ----------
+const RAW = Symbol("raw");
+const ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ENTITIES[c]);
+const raw = (text) => ({ [RAW]: String(text) });
+const flat = (value) =>
+  value == null || value === false
+    ? ""
+    : Array.isArray(value)
+      ? value.map(flat).join("")
+      : typeof value === "object" && RAW in value
+        ? value[RAW]
+        : esc(value);
+const html = (strings, ...values) =>
+  raw(strings.reduce((out, s, i) => out + s + (i < values.length ? flat(values[i]) : ""), ""));
+
+// ---------- datum en tijd ----------
+const memo = new Map();
+const cached = (key, make) => {
+  if (!memo.has(key)) memo.set(key, make());
+  return memo.get(key);
 };
-const monday = (day) =>
-  addDays(day, -((new Date(day + "T12:00Z").getUTCDay() + 6) % 7));
-const btn = (label, action, attrs = "") =>
-  '<button type="button" data-action="' +
-  action +
-  '" ' +
-  attrs +
-  ">" +
-  encode(label) +
-  "</button>";
-const opt = (v, label, selected) =>
-  '<option value="' +
-  encode(v) +
-  '" ' +
-  (v === selected ? "selected" : "") +
-  ">" +
-  encode(label) +
-  "</option>";
-const field = (label, input) => "<label>" + encode(label) + input + "</label>";
-const input = (name, value, type = "text", attrs = "") =>
-  '<input name="' +
-  name +
-  '" type="' +
-  type +
-  '" value="' +
-  encode(value) +
-  '" ' +
-  attrs +
-  ">";
-const timeAt = (seconds, zone) => {
-  const parts = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: zone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(new Date(seconds * 1000));
-  return parts.replace(" ", "T");
+// Kalenderdagen als "jjjj-mm-dd". Rekenen op 12:00 UTC voorkomt zomertijdeffecten.
+const asDate = (d) => new Date(d + "T12:00:00Z");
+const addDays = (d, n) => {
+  const x = asDate(d);
+  x.setUTCDate(x.getUTCDate() + n);
+  return x.toISOString().slice(0, 10);
 };
-const dateLabel = (d) =>
-  new Intl.DateTimeFormat("nl-NL", {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    timeZone: "UTC",
-  }).format(new Date(d + "T12:00Z"));
-const style = `
-:host{display:block;font-family:var(--ha-font-family-body,system-ui,sans-serif);color:var(--primary-text-color,#243635)}
-ha-card{display:block;padding:clamp(12px,2vw,26px);background:var(--card-background-color,white);border-radius:16px}
-h2,h3{margin:.2em 0 .6em} nav,.actions,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}nav{margin-bottom:14px}
-button,input,select{font:inherit;color:inherit}button{cursor:pointer;border:1px solid var(--divider-color,#b7ccca);background:var(--card-background-color,white);padding:.45em .72em;border-radius:7px}
-button[aria-pressed=true],button.primary{background:#176054;color:white}button:disabled{opacity:.5;cursor:default}
-.wrap{overflow:auto;margin:12px 0}table{border-collapse:collapse;width:100%;min-width:650px}th,td{padding:6px;text-align:left;vertical-align:top;border-bottom:1px solid var(--divider-color,#cad7d5)}
-th:first-child{position:sticky;left:0;background:var(--card-background-color,white);z-index:1;width:8em}
-td{min-width:75px}.event{font-size:.85em;background:#d7efe7;color:#143e32;display:block;text-align:left;width:100%;margin:2px 0;border-left:4px solid #297d5b}.verhuur{background:#fff0d8;color:#503b17;border-color:#ad7827}
-.timeline{position:relative;min-width:600px;background:repeating-linear-gradient(to right,transparent 0 calc(4.1667% - 1px),var(--divider-color,#dae5e1) calc(4.1667% - 1px) 4.1667%)}.timeline .event{position:absolute;height:30px;white-space:nowrap;overflow:hidden;padding:3px}
-.panel{margin-top:14px;border-top:1px solid var(--divider-color,#b7ccca);padding-top:15px}form{display:grid;gap:10px;max-width:740px}label{display:grid;gap:4px}input,select{background:var(--card-background-color,white);border:1px solid var(--divider-color,#a5b8b5);padding:6px;border-radius:5px}fieldset{border:1px solid var(--divider-color,#b7ccca);border-radius:7px}fieldset label{display:flex;align-items:center;gap:6px}fieldset input[type=number]{width:4em}.notice{font-weight:600}.muted{color:var(--secondary-text-color,#53635e)}[hidden]{display:none!important}
+const weekday = (d) => (asDate(d).getUTCDay() + 6) % 7; // 0 = maandag
+const mondayOf = (d) => addDays(d, -weekday(d));
+const monthStart = (d) => d.slice(0, 8) + "01";
+const addMonths = (d, n) => {
+  const x = asDate(monthStart(d));
+  x.setUTCMonth(x.getUTCMonth() + n);
+  return x.toISOString().slice(0, 10);
+};
+const daysBetween = (a, b) => Math.round((asDate(b) - asDate(a)) / 86400000);
+const isoWeek = (d) => {
+  const thursday = addDays(d, 3 - weekday(d));
+  return Math.floor(daysBetween(thursday.slice(0, 4) + "-01-01", thursday) / 7) + 1;
+};
+const pad = (n) => String(n).padStart(2, "0");
+// Wandklok-rekenen op "jjjj-mm-ddTuu:mm" (voor formuliervelden).
+const wallAdd = (s, minutes) =>
+  new Date(Date.parse(s + ":00Z") + minutes * 60000).toISOString().slice(0, 16);
+const wallDiff = (a, b) => (Date.parse(b + ":00Z") - Date.parse(a + ":00Z")) / 60000;
+const wallTime = (seconds, zone) =>
+  cached(
+    "wall|" + zone,
+    () =>
+      new Intl.DateTimeFormat("sv-SE", {
+        timeZone: zone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }),
+  )
+    .format(new Date(seconds * 1000))
+    .replace(" ", "T");
+const dayText = (d, options) =>
+  cached(
+    "day|" + JSON.stringify(options),
+    () => new Intl.DateTimeFormat("nl-NL", { ...options, timeZone: "UTC" }),
+  ).format(asDate(d));
+const shortDay = (d) => dayText(d, { weekday: "short", day: "numeric", month: "short" });
+const longDay = (d) => dayText(d, { weekday: "long", day: "numeric", month: "long" });
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const degrees = (v) => String(v).replace(".", ",") + " °C";
+const message = (err) => err?.message || String(err);
+const WEEKDAYS = ["ma", "di", "wo", "do", "vr", "za", "zo"];
+const WEEKDAY_NAMES = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"];
+const MAX_EXTENSION = 12 * 3600;
+
+const STYLE = `
+:host{--sp-opkomst:#2f8a5f;--sp-verhuur:#c27a12;--sp-accent:var(--primary-color,#03a9f4);--sp-on-accent:var(--text-primary-color,#fff);--sp-text:var(--primary-text-color,#1f2b2a);--sp-muted:var(--secondary-text-color,#5f6f6c);--sp-line:var(--divider-color,rgba(0,0,0,.12));--sp-bg:var(--card-background-color,var(--ha-card-background,#fff));--sp-soft:var(--secondary-background-color,rgba(127,127,127,.08));--sp-error:var(--error-color,#db4437);--sp-warn:var(--warning-color,#e8a33d);--sp-ok:var(--success-color,#43a047);display:block;color:var(--sp-text);font-family:var(--ha-font-family-body,system-ui,sans-serif)}
+*{box-sizing:border-box}
+ha-card{display:block;padding:16px;overflow:hidden}
+button{font:inherit;color:inherit}
+.head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.title{margin:0;font-size:1.35em;font-weight:600}
+.head-actions,.nav,.row-actions,.dlg-foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px 12px;flex-wrap:wrap;margin-bottom:12px}
+.btn{cursor:pointer;border:1px solid var(--sp-line);background:transparent;padding:.42em .85em;border-radius:8px;line-height:1.3;white-space:nowrap}
+.btn:hover{background:var(--sp-soft)}
+.btn.primary{background:var(--sp-accent);border-color:var(--sp-accent);color:var(--sp-on-accent);font-weight:500}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.icon{padding:.42em .72em}
+.btn.ghost{border-color:transparent}
+.btn.danger{color:var(--sp-error)}
+.btn.primary.danger{background:var(--sp-error);border-color:var(--sp-error);color:#fff}
+.btn:disabled{opacity:.5;cursor:default}
+.btn:focus-visible,.chip:focus-visible,.seg button:focus-visible,.dayhead:focus-visible,.add:focus-visible,.period:focus-visible,.mday:focus-visible{outline:2px solid var(--sp-accent);outline-offset:2px}
+.period{border:0;background:transparent;font-weight:600;font-size:1.02em;padding:.32em .5em;cursor:pointer;border-radius:6px}
+.period:hover{background:var(--sp-soft)}
+.jump{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0;margin:0}
+.nav{position:relative}
+.seg{display:inline-flex;border:1px solid var(--sp-line);border-radius:8px;overflow:hidden}
+.seg button{cursor:pointer;border:0;background:transparent;padding:.42em .95em}
+.seg button+button{border-left:1px solid var(--sp-line)}
+.seg button[aria-pressed=true]{background:color-mix(in srgb,var(--sp-accent) 16%,transparent);color:var(--sp-accent);font-weight:600}
+.toast{margin:0 0 10px;padding:8px 12px;border-radius:8px;border-left:4px solid var(--sp-ok);background:color-mix(in srgb,var(--sp-ok) 14%,var(--sp-bg))}
+.toast.error{border-color:var(--sp-error);background:color-mix(in srgb,var(--sp-error) 12%,var(--sp-bg))}
+.muted{color:var(--sp-muted)}
+.wrap{overflow-x:auto}
+.grid{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed}
+.grid.week{min-width:760px}
+.grid.dayv{min-width:640px}
+.grid col.rcol{width:9.5em}
+.grid th,.grid td{border-bottom:1px solid var(--sp-line);vertical-align:top;text-align:left;padding:6px}
+.grid thead th{font-weight:500;color:var(--sp-muted);border-bottom-width:2px;padding:4px 6px;vertical-align:bottom}
+.grid tbody th{position:sticky;left:0;z-index:2;background:var(--sp-bg);font-weight:500}
+.grid .corner{position:sticky;left:0;z-index:3;background:var(--sp-bg)}
+.rname{display:block;font-weight:600;line-height:1.25;overflow-wrap:anywhere}
+.rstat{display:flex;align-items:center;gap:5px;font-size:.78em;color:var(--sp-muted);margin-top:3px;white-space:nowrap}
+.rstat .dot{width:7px;height:7px;border-radius:50%;background:var(--sp-line);flex:none}
+.rstat.actief .dot{background:var(--sp-opkomst)}
+.rstat.voorverwarmen .dot{background:var(--sp-warn)}
+.warn{color:var(--sp-error)}
+.dayhead{cursor:pointer;border:0;background:transparent;padding:3px 8px;border-radius:999px;display:inline-flex;gap:5px;align-items:baseline}
+.dayhead:hover{background:var(--sp-soft)}
+.dayhead .dn{font-weight:600;color:var(--sp-text)}
+th.today .dayhead{background:var(--sp-accent);color:var(--sp-on-accent)}
+th.today .dayhead .dn{color:inherit}
+td.today{background:color-mix(in srgb,var(--sp-accent) 5%,transparent)}
+.cell{position:relative;height:3.4em;cursor:pointer;padding-bottom:24px!important}
+.cell:hover{background:var(--sp-soft)}
+.add{position:absolute;right:4px;bottom:3px;border:0;background:transparent;color:var(--sp-muted);font-size:1.1em;line-height:1;padding:2px 7px;border-radius:6px;cursor:pointer;opacity:0}
+.cell:hover .add,.add:focus-visible{opacity:1}
+@media (hover:none){.add{opacity:.55}}
+.chip{--k:var(--sp-opkomst);display:block;width:100%;text-align:left;cursor:pointer;border:0;border-left:4px solid var(--k);background:var(--sp-soft);background:color-mix(in srgb,var(--k) 17%,var(--sp-bg));color:var(--sp-text);border-radius:6px;padding:4px 6px;margin:0 0 4px;font-size:.82em;line-height:1.3;overflow:hidden}
+.chip.verhuur{--k:var(--sp-verhuur)}
+.chip:hover{background:color-mix(in srgb,var(--k) 28%,var(--sp-bg))}
+.chip .time{font-variant-numeric:tabular-nums;color:var(--sp-muted);display:block;font-size:.92em}
+.chip .what{font-weight:500}
+.chip .rep{margin-left:4px;color:var(--sp-muted)}
+.chip.live{box-shadow:inset 0 0 0 2px var(--k)}
+.chip.live .time::after{content:" · nu";color:var(--k);font-weight:600}
+.hours{position:relative;height:1.4em}
+.hours span{position:absolute;padding-left:4px;font-size:.8em;font-variant-numeric:tabular-nums}
+.timeline{position:relative;cursor:pointer;min-height:38px;background-image:linear-gradient(to right,var(--sp-line) 1px,transparent 1px);background-size:var(--hour) 100%}
+.timeline .chip{position:absolute;height:32px;margin:0;white-space:nowrap;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
+.timeline .chip .time{display:inline;font-size:1em;order:2;white-space:nowrap}
+.timeline .chip .what{order:1;flex:none}
+.timeline .chip .rep{order:3}
+.chip.mini .rep{display:none}
+.nowline{position:absolute;top:-6px;bottom:-6px;width:2px;background:var(--sp-error);z-index:1;pointer-events:none}
+.mhead,.mgrid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr))}
+.mhead span{font-size:.8em;color:var(--sp-muted);padding:4px 6px}
+.mgrid{border-top:1px solid var(--sp-line);border-left:1px solid var(--sp-line)}
+.mcell{min-height:7em;border-right:1px solid var(--sp-line);border-bottom:1px solid var(--sp-line);padding:4px;cursor:pointer;min-width:0}
+.mcell:hover{background:var(--sp-soft)}
+.mcell.other{background:color-mix(in srgb,var(--sp-soft) 60%,transparent)}
+.mcell.other .mday{color:var(--sp-muted)}
+.mday{border:0;background:transparent;cursor:pointer;font-weight:600;padding:1px 7px;border-radius:999px;margin-bottom:2px}
+.mcell.today .mday{background:var(--sp-accent);color:var(--sp-on-accent)}
+.chip.mini{padding:2px 5px;margin-bottom:3px;white-space:nowrap;text-overflow:ellipsis}
+.chip.mini .time{display:inline;margin-right:3px}
+.more{border:0;background:transparent;color:var(--sp-accent);cursor:pointer;font-size:.8em;padding:0 4px}
+.month.compact .mcell{min-height:3.6em;text-align:center;padding:3px 1px}
+.dots{display:flex;gap:3px;justify-content:center;flex-wrap:wrap}
+.dots i{width:7px;height:7px;border-radius:50%;background:var(--sp-opkomst)}
+.dots i.verhuur{background:var(--sp-verhuur)}
+.agenda{list-style:none;margin:0;padding:0}
+.aday{padding:8px 0;border-bottom:1px solid var(--sp-line)}
+.aday h3{display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:1em}
+.aday h3 .dayhead{padding:2px 0;font-weight:600}
+.badge{font-size:.72em;background:var(--sp-accent);color:var(--sp-on-accent);padding:1px 8px;border-radius:999px;font-weight:500}
+.chip.arow{padding:8px 10px;font-size:.92em}
+.arow .where{display:block;font-size:.9em;color:var(--sp-muted)}
+.add-row{border:0;background:transparent;color:var(--sp-accent);cursor:pointer;padding:4px 0;font-size:.9em}
+.empty{margin:2px 0 4px;font-size:.9em}
+.footnote{font-size:.8em;margin:10px 0 0}
+.loading,.failed{padding:24px 0;text-align:center}
+dialog{border:0;padding:0;background:var(--sp-bg);color:var(--sp-text);border-radius:16px;width:min(560px,calc(100vw - 32px));max-height:calc(100vh - 48px);box-shadow:0 18px 50px rgba(0,0,0,.35);overflow:hidden}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+.dlg-wrap{display:flex;flex-direction:column;max-height:calc(100vh - 48px);margin:0}
+.dlg-head{display:flex;align-items:center;gap:10px;padding:16px 14px 8px 20px}
+.dlg-head h2{margin:0;font-size:1.2em;flex:1;min-width:0;overflow-wrap:anywhere}
+.dlg-body{padding:4px 20px 14px;overflow:auto}
+.dlg-alert{margin:0 20px 12px;padding:8px 12px;border-radius:8px;border-left:4px solid var(--sp-ok);background:color-mix(in srgb,var(--sp-ok) 12%,var(--sp-bg))}
+.dlg-alert.error{border-color:var(--sp-error);background:color-mix(in srgb,var(--sp-error) 12%,var(--sp-bg))}
+.dlg-alert.warn{border-color:var(--sp-warn);background:color-mix(in srgb,var(--sp-warn) 16%,var(--sp-bg))}
+.dlg-foot{justify-content:flex-end;padding:12px 20px 16px;border-top:1px solid var(--sp-line)}
+.dlg-foot .spacer{flex:1}
+dialog.busy{cursor:progress}
+@media (max-width:600px){dialog{width:100vw;max-width:100vw;height:100%;max-height:100%;border-radius:0}.dlg-wrap{height:100%;max-height:100%}.dlg-body{flex:1}}
+.pill{--k:var(--sp-opkomst);font-size:.75em;font-weight:600;padding:2px 9px;border-radius:999px;background:color-mix(in srgb,var(--k) 20%,var(--sp-bg));border:1px solid color-mix(in srgb,var(--k) 55%,transparent);white-space:nowrap}
+.pill.verhuur{--k:var(--sp-verhuur)}
+.meta{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:4px 0 16px}
+.meta dt{color:var(--sp-muted)}
+.meta dd{margin:0}
+.rooms-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--sp-line)}
+.rooms-list li{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--sp-line);flex-wrap:wrap}
+.rooms-list .info{display:flex;flex-direction:column;gap:2px;min-width:0}
+.rooms-list .info span{font-size:.88em}
+h3.section{font-size:.9em;margin:18px 0 6px;color:var(--sp-muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.fields{display:grid;gap:14px}
+.field{display:grid;gap:5px}
+.field>span,.legend{font-size:.88em;color:var(--sp-muted);font-weight:500}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:480px){.pair{grid-template-columns:1fr}}
+input,select{font:inherit;color:var(--sp-text);background:var(--sp-bg);border:1px solid var(--sp-line);border-radius:8px;padding:.55em .65em;width:100%;min-width:0}
+input:focus,select:focus{outline:2px solid color-mix(in srgb,var(--sp-accent) 55%,transparent);outline-offset:0;border-color:var(--sp-accent)}
+input:disabled{opacity:.45}
+.choice{display:inline-flex;border:1px solid var(--sp-line);border-radius:8px;overflow:hidden;width:max-content;max-width:100%;position:relative}
+.choice label{display:flex;align-items:center;cursor:pointer;padding:.45em .95em}
+.choice label+label{border-left:1px solid var(--sp-line)}
+.choice input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+.choice label:has(input:checked){background:color-mix(in srgb,var(--sp-accent) 16%,transparent);color:var(--sp-accent);font-weight:600}
+.choice label:has(input:focus-visible){outline:2px solid var(--sp-accent);outline-offset:-2px}
+.hint{font-size:.82em;color:var(--sp-muted);margin:0}
+.room-pick{display:grid;border:1px solid var(--sp-line);border-radius:10px;padding:4px 12px}
+.room-pick label{display:grid;grid-template-columns:auto 1fr 5.5em auto;align-items:center;gap:10px;padding:5px 0;cursor:pointer}
+.room-pick label+label{border-top:1px solid var(--sp-line)}
+.room-pick input[type=checkbox]{width:18px;height:18px;margin:0}
+.room-pick input[type=number]{padding:.35em .5em}
+.check{margin:0 auto 0 0;font-size:.88em;flex:1 1 220px;min-width:0}
+.check.ok{color:var(--sp-ok)}
+.check.ok::before{content:"✓ "}
+.check.warn{color:var(--sp-error)}
+.check.warn::before{content:"⚠ "}
+.scope{display:grid;gap:8px}
+.scope label{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--sp-line);border-radius:10px;padding:10px 12px;cursor:pointer}
+.scope label:has(input:checked){border-color:var(--sp-accent);background:color-mix(in srgb,var(--sp-accent) 8%,transparent)}
+.scope input{width:auto;margin-top:3px}
+.scope small{display:block;color:var(--sp-muted)}
+[hidden]{display:none!important}
 `;
 
 class ScoutingPlanner extends HTMLElement {
+  static getStubConfig() {
+    return {};
+  }
+
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this.days = 7;
-    this.panel = "";
+    this.config = {};
+    this.view = "week";
+    this.followToday = true;
     this.seq = 0;
-    this.shadowRoot.addEventListener("click", (e) =>
-      this.click(e).catch((err) => this.note(err.message || String(err))),
-    );
-    this.shadowRoot.addEventListener("submit", (e) => {
-      e.preventDefault();
-      this.submit(e.target).catch((err) =>
-        this.note(err.message || String(err)),
-      );
+    this.checkSeq = 0;
+    this.narrow = false;
+    const root = this.shadowRoot;
+    root.addEventListener("click", (ev) => this.onClick(ev).catch((err) => this.fail(err)));
+    root.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      this.onSubmit(ev.target).catch((err) => this.fail(err));
     });
-    this.shadowRoot.addEventListener("change", (e) => {
-      const f = e.target.form;
-      if (e.target.name === "weekly")
-        f.elements.until.disabled = !e.target.checked;
-      if (e.target.name === "kind" && !this.selected && f.elements.weekly) {
-        f.elements.weekly.checked = e.target.value === "opkomst";
-        f.elements.until.disabled = !f.elements.weekly.checked;
-      }
-      if (e.target.name === "jump") {
-        this.focusDay = e.target.value;
-        this.panel = "";
-        this.refresh();
+    root.addEventListener("change", (ev) => this.onChange(ev));
+    root.addEventListener("input", (ev) => {
+      const form = ev.target.form;
+      if (form?.dataset.form === "booking" && !["checkbox", "radio"].includes(ev.target.type))
+        this.scheduleCheck(form);
+    });
+    this.resizer = new ResizeObserver(([entry]) => {
+      const narrow = entry.contentRect.width < 560;
+      if (narrow !== this.narrow) {
+        this.narrow = narrow;
+        this.renderBody();
       }
     });
   }
+
   setConfig(config) {
-    this.config = config;
+    if (config.view && !["day", "week", "month"].includes(config.view))
+      throw new Error("view moet day, week of month zijn.");
+    if (config.rooms && !Array.isArray(config.rooms))
+      throw new Error("rooms moet een lijst met ruimtenamen zijn.");
+    this.config = config || {};
+    this.view = this.config.view || "week";
+    if (this.data) this.refresh();
   }
-  set hass(value) {
-    this._hass = value;
-    if (!this.focusDay)
-      this.focusDay = timeAt(Date.now() / 1000, value.config.time_zone).slice(
-        0,
-        10,
-      );
-    if (this.isConnected && !this.started) this.start();
+
+  getCardSize() {
+    return 8;
   }
+
+  getGridOptions() {
+    return { columns: "full", min_columns: 6 };
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this.focusDay) this.focusDay = this.today();
+    if (this.isConnected) this.start();
+  }
+
+  get hass() {
+    return this._hass;
+  }
+
   connectedCallback() {
+    this.resizer.observe(this);
     if (this._hass) this.start();
   }
+
   disconnectedCallback() {
-    clearInterval(this.timer);
+    this.resizer.disconnect();
     this.started = false;
     this.seq++;
+    clearInterval(this.poll);
+    this.poll = null;
+    const unsub = this.unsub;
+    this.unsub = null;
+    if (unsub) unsub.then((stop) => stop()).catch(() => {});
   }
+
   start() {
     if (this.started) return;
     this.started = true;
+    if (!this.dialog) this.renderShell();
     this.refresh();
-    this.timer = setInterval(() => {
-      if (!this.panel) this.refresh();
-    }, 30000);
+    this.subscribe();
   }
-  getCardSize() {
-    return 7;
+
+  // Live updates: HA meldt elke herberekening; bij een nieuwe planningsversie laden we opnieuw.
+  async subscribe() {
+    try {
+      this.unsub = this._hass.connection.subscribeMessage((msg) => this.onPush(msg), {
+        type: "scouting_planner/subscribe",
+      });
+      await this.unsub;
+    } catch (err) {
+      this.unsub = null;
+      if (!this.poll) this.poll = setInterval(() => this.started && this.refresh(), 60000);
+    }
   }
+
+  onPush(msg) {
+    if (this.followToday && this.focusDay !== this.today()) {
+      this.focusDay = this.today();
+      this.refresh();
+      return;
+    }
+    if (!this.data) return;
+    if (msg.version !== this.data.version) {
+      this.refresh();
+      return;
+    }
+    this.data.status = msg.status;
+    const active = this.shadowRoot.activeElement;
+    if (!active || !this.body.contains(active)) this.renderBody();
+  }
+
+  today() {
+    return wallTime(Date.now() / 1000, this._hass.config.time_zone).slice(0, 10);
+  }
+
+  now() {
+    return Date.now() / 1000;
+  }
+
+  local(t) {
+    return wallTime(t, this.data.timezone);
+  }
+
+  range() {
+    if (this.view === "day") return { first: this.focusDay, days: 1 };
+    if (this.view === "week") return { first: mondayOf(this.focusDay), days: 7 };
+    const start = monthStart(this.focusDay);
+    const first = mondayOf(start);
+    const last = addDays(addMonths(start, 1), -1);
+    return { first, days: daysBetween(first, addDays(mondayOf(last), 6)) + 1 };
+  }
+
+  inRange(d) {
+    return this.first <= d && d < addDays(this.first, this.days);
+  }
+
   async refresh() {
     const seq = ++this.seq;
-    this.first = this.days === 7 ? monday(this.focusDay) : this.focusDay;
+    const { first, days } = this.range();
+    const view = this.view;
     try {
-      const data = await this._hass.callWS({
-        type: "scouting_planner/view",
-        start: this.first,
-        days: this.days,
-      });
+      const data = await this._hass.callWS({ type: "scouting_planner/view", start: first, days });
       if (seq !== this.seq) return;
-      this.data = data;
-      this.render();
+      Object.assign(this, { data, first, days, shown: view });
+      this.renderToolbar();
+      this.renderBody();
+      this.syncDialog();
     } catch (err) {
       if (seq !== this.seq) return;
-      if (!this.data)
-        this.shadowRoot.innerHTML =
-          "<ha-card>Ruimteplanner laden mislukt. " +
-          btn("Opnieuw laden", "reload") +
-          '<p role="status"></p></ha-card>';
-      this.note(err.message || String(err));
+      if (this.data) this.toast(message(err), "error");
+      else
+        this.body.innerHTML = flat(
+          html`<div class="failed"><p>Ruimteplanner laden mislukt: ${message(err)}</p><button type="button" class="btn" data-action="reload">Opnieuw laden</button></div>`,
+        );
     }
   }
-  note(text) {
-    const n = this.shadowRoot.querySelector("[role=status]");
-    if (n) n.textContent = text;
-  }
-  get rooms() {
-    return Object.entries(this.data.rooms);
-  }
-  get admin() {
-    return this.data.role === "coord";
-  }
-  local(t) {
-    return timeAt(t, this.data.timezone);
-  }
-  bookButton(e, r, attrs = "") {
-    const title =
-      this.local(e.start).slice(-5) +
-      "–" +
-      this.local(e.ends[r]).slice(-5) +
-      " " +
-      e.title +
-      (e.weekly ? " ↻" : "");
-    return btn(
-      title,
-      "detail",
-      'class="event ' +
-        e.kind +
-        '" data-i="' +
-        this.data.events.indexOf(e) +
-        '" data-room="' +
-        r +
-        '" title="' +
-        encode(title) +
-        '" ' +
-        attrs,
-    );
-  }
-  grid() {
-    const dates = Array.from({ length: this.days }, (_, i) =>
-      addDays(this.first, i),
-    );
-    const visible = this.rooms.filter(
-      ([r, room]) =>
-        !room.archived || this.data.events.some((e) => r in e.rooms),
-    );
-    const headings =
-      this.days === 7
-        ? dates
-            .map(
-              (d) =>
-                "<th>" +
-                btn(dateLabel(d), "onDay", 'data-date="' + d + '"') +
-                "</th>",
-            )
-            .join("")
-        : '<th><div class="row" style="justify-content:space-between;min-width:600px">' +
-          ["00", "04", "08", "12", "16", "20", "24"]
-            .map((h) => "<span>" + h + "</span>")
-            .join("") +
-          "</div></th>";
-    const rows = visible.map(([r, room]) => {
-      const cells = dates.map((d) => {
-        const list = this.data.events.filter(
-          (e) =>
-            r in e.rooms &&
-            this.local(e.start).slice(0, 10) <= d &&
-            this.local(e.ends[r] - 1).slice(0, 10) >= d,
-        );
-        if (this.days === 7)
-          return (
-            "<td>" + list.map((e) => this.bookButton(e, r)).join("") + "</td>"
-          );
-        const laneEnds = [];
-        const minutes = (t) => {
-          const s = this.local(t);
-          return s.slice(0, 10) < d
-            ? 0
-            : s.slice(0, 10) > d
-              ? 1440
-              : Number(s.slice(11, 13)) * 60 + Number(s.slice(14));
-        };
-        const blocks = list.map((e) => {
-          let lane = laneEnds.findIndex((end) => end <= e.start);
-          if (lane === -1) lane = laneEnds.length;
-          laneEnds[lane] = e.ends[r];
-          const x = minutes(e.start),
-            width = Math.max(1, minutes(e.ends[r]) - x);
-          return this.bookButton(
-            e,
-            r,
-            'style="left:' +
-              x / 14.4 +
-              "%;width:" +
-              width / 14.4 +
-              "%;top:" +
-              lane * 33 +
-              'px"',
-          );
-        });
-        return (
-          '<td><div class="timeline" style="height:' +
-          Math.max(1, laneEnds.length) * 33 +
-          'px">' +
-          blocks.join("") +
-          "</div></td>"
-        );
-      });
-      return (
-        '<tr><th scope="row">' +
-        encode(room.name) +
-        (room.archived ? " (archief)" : "") +
-        "</th>" +
-        cells.join("") +
-        "</tr>"
-      );
+
+  // ---------- opbouw ----------
+  renderShell() {
+    this.shadowRoot.innerHTML = flat(html`<style>${raw(STYLE)}</style>
+<ha-card>
+  <div class="head">
+    <h2 class="title"></h2>
+    <div class="head-actions">
+      <button type="button" class="btn" data-action="rooms">Ruimtes</button>
+      <button type="button" class="btn primary" data-action="new">+ Nieuwe boeking</button>
+    </div>
+  </div>
+  <div class="toolbar">
+    <div class="nav">
+      <button type="button" class="btn icon" data-action="prev" aria-label="Vorige">‹</button>
+      <button type="button" class="btn" data-action="today">Vandaag</button>
+      <button type="button" class="btn icon" data-action="next" aria-label="Volgende">›</button>
+      <button type="button" class="period" data-action="pick" title="Kies een datum"></button>
+      <input type="date" class="jump" name="jump" tabindex="-1" aria-hidden="true">
+    </div>
+    <div class="seg" role="group" aria-label="Weergave">
+      <button type="button" data-action="view" data-view="day">Dag</button>
+      <button type="button" data-action="view" data-view="week">Week</button>
+      <button type="button" data-action="view" data-view="month">Maand</button>
+    </div>
+  </div>
+  <div class="toast" role="status" aria-live="polite" hidden></div>
+  <div class="body"><p class="loading muted">Planner laden…</p></div>
+</ha-card>
+<dialog aria-labelledby="dlg-title"></dialog>`);
+    this.body = this.shadowRoot.querySelector(".body");
+    this.dialog = this.shadowRoot.querySelector("dialog");
+    this.dialog.addEventListener("close", () => {
+      this.dlg = null;
+      this.dialog.innerHTML = "";
     });
-    return (
-      '<div class="wrap"><table><thead><tr><th>Ruimte</th>' +
-      headings +
-      "</tr></thead><tbody>" +
-      rows.join("") +
-      "</tbody></table></div>"
+    this.dialog.addEventListener("click", (ev) => {
+      if (ev.target === this.dialog) this.closeDialog();
+    });
+    this.renderToolbar();
+  }
+
+  renderToolbar() {
+    const root = this.shadowRoot;
+    root.querySelector(".title").textContent = this.config.title ?? "Ruimteplanner";
+    root.querySelector(".period").textContent = this.periodLabel();
+    root.querySelector(".jump").value = this.focusDay || "";
+    for (const b of root.querySelectorAll("[data-action=view]"))
+      b.setAttribute("aria-pressed", String(b.dataset.view === this.view));
+  }
+
+  periodLabel() {
+    const d = this.focusDay;
+    if (!d) return "";
+    if (this.view === "day") return cap(longDay(d)) + " " + d.slice(0, 4);
+    if (this.view === "month") return cap(dayText(d, { month: "long", year: "numeric" }));
+    const a = mondayOf(d);
+    const b = addDays(a, 6);
+    const from = a.slice(5, 7) === b.slice(5, 7) ? Number(a.slice(8)) : dayText(a, { day: "numeric", month: "short" });
+    return `${from} – ${dayText(b, { day: "numeric", month: "short", year: "numeric" })} · week ${isoWeek(a)}`;
+  }
+
+  rooms() {
+    const filter = (this.config.rooms || []).map((x) => String(x).toLowerCase());
+    return Object.entries(this.data.rooms).filter(
+      ([id, room]) =>
+        (!room.archived || this.data.events.some((e) => id in e.rooms)) &&
+        (!filter.length || filter.includes(id.toLowerCase()) || filter.includes(room.name.toLowerCase())),
     );
   }
-  render() {
-    const role = this.data.role;
-    this.shadowRoot.innerHTML =
-      "<style>" +
-      style +
-      "</style><ha-card><h2>Ruimteplanner</h2><nav>" +
-      btn("Vorige", "prev") +
-      btn("Vandaag", "today") +
-      btn("Volgende", "next") +
-      input("jump", this.focusDay, "date", 'aria-label="Ga naar datum"') +
-      btn("Dag", "day", 'aria-pressed="' + (this.days === 1) + '"') +
-      btn("Week", "week", 'aria-pressed="' + (this.days === 7) + '"') +
-      (role !== "viewer"
-        ? btn("Nieuwe boeking", "new", 'class="primary"')
-        : "") +
-      (this.admin ? btn("Ruimtes en toegang", "manage") : "") +
-      "</nav><strong>" +
-      dateLabel(this.first) +
-      (this.days === 7 ? " – " + dateLabel(addDays(this.first, 6)) : "") +
-      "</strong>" +
-      this.grid() +
-      '<div class="panel" ' +
-      (!this.panel ? "hidden" : "") +
-      '></div><p class="notice" role="status" aria-live="polite"></p></ha-card>';
-    if (this.panel) this.showPanel();
+
+  lastEnd(e) {
+    return Math.max(...Object.values(e.ends));
   }
-  showPanel() {
-    const el = this.shadowRoot.querySelector(".panel");
-    el.hidden = false;
-    const close = btn("Sluiten", "close");
-    if (this.panel === "manage") {
-      const list = this.rooms
-        .map(
-          ([id, r]) =>
-            "<p>" +
-            encode(r.name) +
-            " · " +
-            r.idle +
-            " °C" +
-            (r.archived ? " · buiten gebruik" : "") +
-            " " +
-            btn(
-              r.archived ? "Herstellen" : "Wijzigen",
-              "room",
-              'data-room="' + id + '"',
-            ) +
-            (!r.archived
-              ? btn(
-                  "Buiten gebruik stellen",
-                  "archive",
-                  'data-room="' + id + '"',
-                )
-              : "") +
-            "</p>",
-        )
-        .join("");
-      el.innerHTML =
-        "<h3>Ruimtebeheer</h3>" +
-        list +
-        btn("Ruimte toevoegen", "room") +
-        '<h3>Toegang</h3><form data-form="role">' +
-        field(
-          "Home Assistant-gebruikers-ID",
-          input("user", "", "text", "required"),
-        ) +
-        field(
-          "Rol",
-          '<select name="role">' +
-            opt("lead", "Leiding") +
-            opt("tenant", "Verhuur") +
-            opt("viewer", "Alleen kijken") +
-            "</select>",
-        ) +
-        "<button>Rol opslaan</button></form>" +
-        Object.entries(this.data.roles)
-          .map(
-            ([id, r]) =>
-              "<small>" + encode(id) + " · " + encode(r) + "</small><br>",
-          )
-          .join("") +
-        close;
-    } else if (this.panel === "room") {
-      const r = this.data.rooms[this.room] || {
-        name: "",
-        idle: 14,
-        preheat: 0,
-        climate: "",
-      };
-      const climates = Object.keys(this._hass.states || {}).filter((k) =>
-        k.startsWith("climate."),
-      );
-      el.innerHTML =
-        "<h3>" +
-        (!this.room
-          ? "Ruimte toevoegen"
-          : r.archived
-            ? "Ruimte herstellen"
-            : "Ruimte wijzigen") +
-        '</h3><form data-form="room">' +
-        field("Naam", input("name", r.name, "text", "required maxlength=100")) +
-        field(
-          "Basistemperatuur (°C)",
-          input("idle", r.idle, "number", "min=5 max=30 step=0.1 required"),
-        ) +
-        field(
-          "Voorverwarmen (minuten)",
-          input("preheat", r.preheat, "number", "min=0 max=360 required"),
-        ) +
-        field(
-          "Thermostaat",
-          '<select name="climate">' +
-            opt("", "Geen thermostaat", r.climate) +
-            [...new Set([...climates, ...(r.climate ? [r.climate] : [])])]
-              .map((c) => opt(c, c, r.climate))
-              .join("") +
-            "</select>",
-        ) +
-        "<small>" +
-        (this.data.control
-          ? "Aansturing staat aan."
-          : "Simulatie. De planner berekent de doeltemperatuur.") +
-        '</small><div><button class="primary">Ruimte opslaan</button> ' +
-        close +
-        "</div></form>";
-    } else if (this.panel === "detail") {
-      const e = this.selected,
-        r = this.room,
-        mine = this.admin || e.mine,
-        now = Date.now() / 1000;
-      const edit = mine && (this.admin || this.data.role === "lead");
-      const active = e.start <= now && now < e.ends[r];
-      let actions = "";
-      if (edit && e.start >= now)
-        actions +=
-          btn("Alleen deze datum wijzigen", "edit") +
-          (e.weekly ? btn("Deze en volgende wijzigen", "future") : "") +
-          btn("Deze datum afzeggen", "cancel") +
-          (e.weekly ? btn("Reeks vanaf hier stoppen", "stop") : "");
-      if (active && edit)
-        actions +=
-          btn("Verleng met 30 min", "extend") +
-          btn("Geef ruimte vrij", "release");
-      if (
-        active &&
-        e.mine &&
-        this.data.role === "tenant" &&
-        !e.requests.includes(r)
-      )
-        actions += btn("Vraag 30 min extra aan", "request");
-      if (e.requests.includes(r))
-        actions +=
-          " <strong>Verlenging aangevraagd</strong> " +
-          (this.admin ? btn("Afwijzen", "deny") : "");
-      el.innerHTML =
-        "<h3>" +
-        encode(e.title) +
-        "</h3><p>" +
-        encode(this.local(e.start).replace("T", " ")) +
-        " · " +
-        (e.shared ? "Delen toegestaan" : "Exclusief") +
-        "</p>" +
-        Object.entries(e.rooms)
-          .map(
-            ([k, t]) =>
-              "<p>" +
-              encode(this.data.rooms[k].name) +
-              " · " +
-              t +
-              " °C · tot " +
-              encode(this.local(e.ends[k]).replace("T", " ")) +
-              "</p>",
-          )
-          .join("") +
-        "<p>Geselecteerde ruimte: " +
-        encode(this.data.rooms[r].name) +
-        '</p><div class="actions">' +
-        actions +
-        close +
-        "</div>";
-    } else {
-      const e = this.selected;
-      const start = e ? this.local(e.start) : this.focusDay + "T19:00";
-      const end = e ? this.local(e.end) : this.focusDay + "T21:00";
-      const kind =
-        e?.kind || (this.data.role === "tenant" ? "verhuur" : "opkomst");
-      const weekly = e?.weekly ?? kind === "opkomst";
-      el.innerHTML =
-        "<h3>" +
-        (!e
-          ? "Nieuwe boeking"
-          : this.scope === "future"
-            ? "Deze en volgende opkomsten"
-            : "Alleen deze datum") +
-        '</h3><form data-form="booking">' +
-        field(
-          "Naam van de activiteit",
-          input("title", e?.title || "", "text", "required maxlength=100"),
-        ) +
-        field(
-          "Soort",
-          '<select name="kind">' +
-            (this.data.role !== "tenant"
-              ? opt("opkomst", "Opkomst", kind)
-              : "") +
-            (this.data.role !== "lead" ? opt("verhuur", "Verhuur", kind) : "") +
-            "</select>",
-        ) +
-        '<div class="row">' +
-        field("Begin", input("start", start, "datetime-local", "required")) +
-        field("Einde", input("end", end, "datetime-local", "required")) +
-        "</div>" +
-        (!e
-          ? '<div class="row">' +
-            field(
-              "Wekelijks",
-              input("weekly", "1", "checkbox", weekly ? "checked" : ""),
-            ) +
-            field(
-              "Laatste datum (optioneel)",
-              input("until", "", "date", weekly ? "" : "disabled"),
-            ) +
-            "</div>"
-          : "") +
-        "<fieldset><legend>Ruimtes en gewenste temperatuur</legend>" +
-        this.rooms
-          .filter(([, v]) => !v.archived)
-          .map(
-            ([id, r]) =>
-              "<label>" +
-              input(
-                "room",
-                id,
-                "checkbox",
-                e && id in e.rooms ? "checked" : "",
-              ) +
-              encode(r.name) +
-              input(
-                "goal_" + id,
-                e?.rooms[id] ?? 18,
-                "number",
-                'min=5 max=30 step=0.1 aria-label="Temperatuur ' +
-                  encode(r.name) +
-                  '"',
-              ) +
-              " °C</label>",
-          )
-          .join("") +
-        "</fieldset>" +
-        field(
-          "Gebruik",
-          '<select name="shared">' +
-            opt("no", "Exclusief", e?.shared ? "yes" : "no") +
-            opt(
-              "yes",
-              "Delen bij gelijke temperatuur",
-              e?.shared ? "yes" : "no",
-            ) +
-            "</select>",
-        ) +
-        '<div class="actions">' +
-        btn("Controleer overlap", "preview") +
-        '<button class="primary">Boeking opslaan</button>' +
-        close +
-        "</div></form>";
-    }
+
+  // Dagen waarop een boeking in week, maand en agenda staat. Een korte nacht
+  // (bijvoorbeeld 17:00–00:30) blijft bij de eerste dag.
+  span(e, end) {
+    const first = this.local(e.start).slice(0, 10);
+    let last = this.local(end - 1).slice(0, 10);
+    if (last > first && end - e.start < 18 * 3600 && this.local(end).slice(11) <= "06:00")
+      last = addDays(last, -1);
+    return [first, last];
   }
-  async mutate(action, payload, preview = false) {
-    if (this.busy) return;
-    this.busy = true;
-    try {
-      const result = await this._hass.callWS({
-        type: "scouting_planner/change",
-        action,
-        payload,
-        version: this.data.version,
-        preview,
-      });
-      if (preview) {
-        const shared = result.shared_rooms.length
-          ? " Gedeeld met een andere boeking in " +
-            result.shared_rooms.join(", ") +
-            "."
-          : "";
-        this.note(
-          "De gekozen ruimtes en tijden passen in de planning." + shared,
+
+  onDay(e, end, d) {
+    const [a, b] = this.span(e, end);
+    return a <= d && d <= b;
+  }
+
+  timeText(e, end, d, compact = false) {
+    const [a, b] = this.span(e, end);
+    const s = this.local(e.start).slice(11);
+    const t = this.local(end).slice(11);
+    if (a === b) return compact ? s : `${s}–${t}`;
+    if (d === a) return compact ? s : `vanaf ${s}`;
+    if (d === b) return `tot ${t}`;
+    return "hele dag";
+  }
+
+  chip(e, room, text, extra = "", style = "", day = null) {
+    const end = room ? e.ends[room] : this.lastEnd(e);
+    const live = e.start <= this.now() && this.now() < end && (!day || day === this.today());
+    const where = Object.keys(e.rooms)
+      .map((r) => this.data.rooms[r]?.name)
+      .join(", ");
+    return html`<button type="button" class="chip ${e.kind} ${live ? "live" : ""} ${extra}" style="${style}" data-action="detail" data-id="${e.id}" data-key="${e.key}" data-room="${room || ""}" title="${text} ${e.title} · ${where}${e.weekly ? " · wekelijks" : ""}"><span class="time">${text}</span> <span class="what">${e.title}</span>${e.weekly ? html`<span class="rep" aria-label="wekelijks">↻</span>` : ""}</button>`;
+  }
+
+  roomHead(r, room) {
+    const st = this.data.status?.[r];
+    if (room.archived) return html`<span class="rname">${room.name}</span><span class="rstat">buiten gebruik</span>`;
+    return html`<span class="rname">${room.name}</span>${
+      st
+        ? html`<span class="rstat ${st.mode}" title="${st.error || ""}"><span class="dot"></span>${degrees(st.target)} · ${st.mode}${st.error ? html` <span class="warn" aria-label="${st.error}">⚠</span>` : ""}</span>`
+        : ""
+    }`;
+  }
+
+  renderBody() {
+    if (!this.body || !this.data) return;
+    if (this.clientWidth) this.narrow = this.clientWidth < 560;
+    const wrap = this.body.querySelector(".wrap");
+    const scroll = wrap && [wrap.scrollLeft, wrap.scrollTop];
+    const dates = Array.from({ length: this.days }, (_, i) => addDays(this.first, i));
+    const content =
+      this.shown === "month"
+        ? this.renderMonth(dates)
+        : this.narrow
+          ? this.renderAgenda(dates)
+          : this.shown === "day"
+            ? this.renderDay(dates[0])
+            : this.renderWeek(dates);
+    this.body.innerHTML = flat(
+      html`${content}${this.data.control ? "" : html`<p class="footnote muted">Simulatie: de planner berekent doeltemperaturen maar stuurt geen thermostaten aan.</p>`}`,
+    );
+    const next = this.body.querySelector(".wrap");
+    if (next && scroll) [next.scrollLeft, next.scrollTop] = scroll;
+  }
+
+  noRooms() {
+    return html`<p class="muted">Nog geen ruimtes. Kies <strong>Ruimtes</strong> om er een toe te voegen.</p>`;
+  }
+
+  renderWeek(dates) {
+    const rooms = this.rooms();
+    if (!rooms.length) return this.noRooms();
+    const today = this.today();
+    return html`<div class="wrap"><table class="grid week"><colgroup><col class="rcol">${dates.map(() => html`<col>`)}</colgroup>
+<thead><tr><th scope="col" class="corner">Ruimte</th>${dates.map(
+      (d) =>
+        html`<th scope="col" class="${d === today ? "today" : ""}"><button type="button" class="dayhead" data-action="openDay" data-date="${d}" title="Dagweergave ${longDay(d)}"><span>${WEEKDAYS[weekday(d)]}</span><span class="dn">${Number(d.slice(8))}</span></button></th>`,
+    )}</tr></thead>
+<tbody>${rooms.map(
+      ([r, room]) =>
+        html`<tr><th scope="row">${this.roomHead(r, room)}</th>${dates.map((d) => {
+          const list = this.data.events.filter((e) => r in e.rooms && this.onDay(e, e.ends[r], d));
+          return html`<td class="${room.archived ? "" : "cell"} ${d === today ? "today" : ""}" ${room.archived ? "" : raw(`data-action="slot" data-room="${esc(r)}" data-date="${d}"`)}>${list.map((e) =>
+            this.chip(e, r, this.timeText(e, e.ends[r], d), "", "", d),
+          )}${room.archived ? "" : html`<button type="button" class="add" data-action="slot" data-room="${r}" data-date="${d}" aria-label="Nieuwe boeking in ${room.name} op ${shortDay(d)}">+</button>`}</td>`;
+        })}</tr>`,
+    )}</tbody></table></div>`;
+  }
+
+  renderDay(d) {
+    const rooms = this.rooms();
+    if (!rooms.length) return this.noRooms();
+    const minutes = (t) => {
+      const s = this.local(t);
+      const date = s.slice(0, 10);
+      return date < d ? 0 : date > d ? 1440 : Number(s.slice(11, 13)) * 60 + Number(s.slice(14));
+    };
+    const rows = rooms.map(([r, room]) => {
+      const list = this.data.events
+        .filter((e) => r in e.rooms && this.local(e.start).slice(0, 10) <= d && this.local(e.ends[r] - 1).slice(0, 10) >= d)
+        .map((e) => ({ e, x0: minutes(e.start), x1: minutes(e.ends[r]) }));
+      return { r, room, list };
+    });
+    // Toon het gebruikelijke dagdeel (8–23 uur), uitgebreid tot de vroegste en laatste boeking.
+    let h0 = 8;
+    let h1 = 23;
+    for (const { list } of rows)
+      for (const { x0, x1 } of list) {
+        h0 = Math.min(h0, Math.floor(x0 / 60));
+        h1 = Math.max(h1, Math.ceil(x1 / 60));
+      }
+    const span = (h1 - h0) * 60;
+    const pct = (m) => (((m - h0 * 60) / span) * 100).toFixed(3);
+    const stepH = h1 - h0 > 16 ? 2 : 1;
+    const hours = [];
+    for (let h = h0; h < h1; h += stepH) hours.push(h);
+    const today = this.today();
+    const nowM = d === today ? minutes(this.now()) : null;
+    const nowLine = nowM !== null && nowM >= h0 * 60 && nowM <= h1 * 60 ? html`<div class="nowline" style="left:${pct(nowM)}%"></div>` : "";
+    return html`<div class="wrap"><table class="grid dayv"><colgroup><col class="rcol"><col></colgroup>
+<thead><tr><th scope="col" class="corner">Ruimte</th><th scope="col"><div class="hours">${hours.map(
+      (h) => html`<span style="left:${pct(h * 60)}%" title="${pad(h)}:00">${pad(h)}</span>`,
+    )}</div></th></tr></thead>
+<tbody>${rows.map(({ r, room, list }) => {
+      const laneEnds = [];
+      const blocks = list.map(({ e, x0, x1 }) => {
+        let lane = laneEnds.findIndex((end) => end <= x0);
+        if (lane === -1) lane = laneEnds.length;
+        laneEnds[lane] = x1;
+        const left = Math.max(x0, h0 * 60);
+        const width = Math.max(10, x1 - left);
+        return this.chip(
+          e,
+          r,
+          this.timeText(e, e.ends[r], d),
+          "",
+          `left:${pct(left)}%;width:calc(${((width / span) * 100).toFixed(3)}% - 2px);top:${3 + lane * 35}px`,
+          d,
         );
+      });
+      return html`<tr><th scope="row">${this.roomHead(r, room)}</th><td><div class="timeline" ${room.archived ? "" : raw(`data-action="slot" data-room="${esc(r)}" data-date="${d}"`)} data-h0="${h0}" data-h1="${h1}" style="--hour:calc(100% / ${h1 - h0});height:${Math.max(1, laneEnds.length) * 35 + 6}px">${nowLine}${blocks}</div></td></tr>`;
+    })}</tbody></table></div>`;
+  }
+
+  renderMonth(dates) {
+    const visible = new Set(this.rooms().map(([r]) => r));
+    const month = this.focusDay.slice(0, 7);
+    const today = this.today();
+    const compact = this.narrow;
+    return html`<div class="month ${compact ? "compact" : ""}"><div class="mhead">${WEEKDAYS.map((w) => html`<span>${w}</span>`)}</div><div class="mgrid">${dates.map((d) => {
+      const list = this.data.events.filter(
+        (e) => Object.keys(e.rooms).some((r) => visible.has(r)) && this.onDay(e, this.lastEnd(e), d),
+      );
+      const limit = 3;
+      const shown = list.length > limit + 1 ? list.slice(0, limit) : list;
+      return html`<div class="mcell ${d.slice(0, 7) !== month ? "other" : ""} ${d === today ? "today" : ""}" data-action="openDay" data-date="${d}"><button type="button" class="mday" data-action="openDay" data-date="${d}" aria-label="${longDay(d)}${list.length ? `, ${list.length} boekingen` : ""}">${Number(d.slice(8))}</button>${
+        compact
+          ? html`<span class="dots">${list.slice(0, 4).map((e) => html`<i class="${e.kind}"></i>`)}</span>`
+          : html`${shown.map((e) =>
+              this.chip(e, Object.keys(e.rooms).find((r) => visible.has(r)), this.timeText(e, this.lastEnd(e), d, true), "mini", "", d),
+            )}${list.length > shown.length ? html`<button type="button" class="more" data-action="openDay" data-date="${d}">+${list.length - shown.length} meer</button>` : ""}`
+      }</div>`;
+    })}</div></div>`;
+  }
+
+  renderAgenda(dates) {
+    const visible = new Set(this.rooms().map(([r]) => r));
+    if (!visible.size) return this.noRooms();
+    const today = this.today();
+    return html`<ol class="agenda">${dates.map((d) => {
+      const list = this.data.events.filter(
+        (e) => Object.keys(e.rooms).some((r) => visible.has(r)) && this.onDay(e, this.lastEnd(e), d),
+      );
+      const past = d < today;
+      // Lege dagen uit het verleden houden vandaag niet langer onderaan het scherm.
+      if (past && !list.length && dates.length > 1) return "";
+      return html`<li class="aday"><h3><button type="button" class="dayhead" data-action="openDay" data-date="${d}">${cap(longDay(d))}</button>${d === today ? html`<span class="badge">vandaag</span>` : ""}</h3>${
+        list.length
+          ? list.map((e) => {
+              const rooms = Object.keys(e.rooms).filter((r) => visible.has(r));
+              const live = d === today && e.start <= this.now() && this.now() < this.lastEnd(e);
+              return html`<button type="button" class="chip arow ${e.kind} ${live ? "live" : ""}" data-action="detail" data-id="${e.id}" data-key="${e.key}" data-room="${rooms[0]}"><span class="time">${this.timeText(e, this.lastEnd(e), d)}</span><span class="what">${e.title}${e.weekly ? " ↻" : ""}</span><span class="where">${rooms.map((r) => this.data.rooms[r].name).join(" · ")}</span></button>`;
+            })
+          : html`<p class="empty muted">Geen boekingen</p>`
+      }${past ? "" : html`<button type="button" class="add-row" data-action="slot" data-date="${d}" data-room="">+ Boeking toevoegen</button>`}</li>`;
+    })}</ol>`;
+  }
+
+  // ---------- interactie ----------
+  async onClick(ev) {
+    const el = ev.target.closest("[data-action]");
+    if (!el) return;
+    const action = el.dataset.action;
+    const s = this.dlg;
+    switch (action) {
+      case "prev":
+      case "next": {
+        const n = action === "next" ? 1 : -1;
+        this.followToday = false;
+        this.focusDay =
+          this.view === "day"
+            ? addDays(this.focusDay, n)
+            : this.view === "week"
+              ? addDays(this.focusDay, 7 * n)
+              : addMonths(this.focusDay, n);
+        this.renderToolbar();
+        return this.refresh();
+      }
+      case "today":
+        this.followToday = true;
+        this.focusDay = this.today();
+        this.renderToolbar();
+        return this.refresh();
+      case "view":
+        this.view = el.dataset.view;
+        this.renderToolbar();
+        return this.refresh();
+      case "pick": {
+        const input = this.shadowRoot.querySelector(".jump");
+        try {
+          input.showPicker();
+        } catch {
+          input.focus();
+        }
         return;
       }
-      this.panel = ["room", "archive", "role"].includes(action) ? "manage" : "";
-      this.selected = null;
-      await this.refresh();
-      this.note("Opgeslagen.");
-    } finally {
-      this.busy = false;
-    }
-  }
-  submit(form, preview = false) {
-    const f = new FormData(form),
-      p = Object.fromEntries(f);
-    if (form.dataset.form === "room")
-      return this.mutate("room", {
-        ...p,
-        id: this.room || null,
-        idle: Number(p.idle),
-        preheat: Number(p.preheat),
-      });
-    if (form.dataset.form === "role") return this.mutate("role", p);
-    const e = this.selected;
-    const rooms = Object.fromEntries(
-      f.getAll("room").map((id) => [id, Number(f.get("goal_" + id))]),
-    );
-    return this.mutate(
-      e ? "edit" : "create",
-      {
-        title: p.title,
-        kind: p.kind,
-        start: p.start,
-        end: p.end,
-        rooms,
-        shared: p.shared === "yes",
-        weekly: !!p.weekly,
-        until: p.until || null,
-        ...(e ? { id: e.id, key: e.key, scope: this.scope } : {}),
-      },
-      preview,
-    );
-  }
-  async click(ev) {
-    const b = ev.target.closest("[data-action]");
-    if (!b) return;
-    const a = b.dataset.action,
-      e = this.selected;
-    if (
-      ["prev", "today", "next", "onDay", "week", "day", "reload"].includes(a)
-    ) {
-      if (a === "prev" || a === "next")
-        this.focusDay = addDays(
-          this.focusDay,
-          (a === "prev" ? -1 : 1) * this.days,
+      case "reload":
+        return this.refresh();
+      case "openDay":
+        this.focusDay = el.dataset.date;
+        this.followToday = false;
+        this.view = "day";
+        this.renderToolbar();
+        return this.refresh();
+      case "detail":
+        return this.openDetail(el.dataset.id, el.dataset.key, el.dataset.room);
+      case "slot":
+        return this.openSlot(el, ev);
+      case "new":
+        return this.openDialog({ mode: "booking", date: this.defaultDate() });
+      case "rooms":
+        return this.openDialog({ mode: "rooms" });
+      case "close":
+        return this.closeDialog();
+      case "back":
+        return this.openDialog(s.back);
+      case "edit": {
+        const e = this.find(s);
+        if (e.weekly) return this.openDialog({ mode: "scope", purpose: "edit", id: e.id, key: e.key, back: s });
+        return this.openDialog({ mode: "booking", id: e.id, key: e.key, rev: e.rev, scope: "one", back: s });
+      }
+      case "cancel": {
+        const e = this.find(s);
+        if (e.weekly) return this.openDialog({ mode: "scope", purpose: "cancel", id: e.id, key: e.key, back: s });
+        return this.openDialog({
+          mode: "confirm",
+          title: "Boeking afzeggen",
+          text: `‘${e.title}’ op ${shortDay(this.local(e.start).slice(0, 10))} afzeggen?`,
+          action: "cancel",
+          payload: { id: e.id, key: e.key, scope: "one", rev: e.rev },
+          button: "Afzeggen",
+          done: "Boeking afgezegd.",
+          back: s,
+        });
+      }
+      case "extend": {
+        const e = this.find(s);
+        const room = el.dataset.room;
+        await this.busy(() =>
+          this.mutate("extend", { id: e.id, key: e.key, room, expected_end: e.ends[room] }),
         );
-      if (a === "today")
-        this.focusDay = timeAt(
-          Date.now() / 1000,
-          this._hass.config.time_zone,
-        ).slice(0, 10);
-      if (a === "onDay") this.focusDay = b.dataset.date;
-      if (a === "week") this.days = 7;
-      if (a === "day" || a === "onDay") this.days = 1;
-      this.panel = "";
-      await this.refresh();
-      return;
-    }
-    if (a === "preview") {
-      const form = b.closest("form");
-      if (form.reportValidity()) await this.submit(form, true);
-      return;
-    }
-    if (a === "archive") {
-      if (
-        confirm(
-          "Deze ruimte buiten gebruik stellen? Eerdere boekingen blijven zichtbaar.",
-        )
-      )
-        await this.mutate(a, { id: b.dataset.room });
-      return;
-    }
-    if (
-      ["extend", "deny", "request", "release", "cancel", "stop"].includes(a)
-    ) {
-      if (
-        ["cancel", "stop", "release"].includes(a) &&
-        !confirm(b.textContent + "?")
-      )
+        const fresh = this.find(s);
+        if (fresh) this.alert(`${this.data.rooms[room].name} verlengd tot ${this.local(fresh.ends[room]).slice(11)}.`);
         return;
-      await this.mutate(a === "stop" ? "cancel" : a, {
-        id: e.id,
-        key: e.key,
-        scope: a === "stop" ? "future" : "one",
-        room: this.room,
-        expected_end: e.ends[this.room],
-      });
+      }
+      case "release": {
+        const e = this.find(s);
+        const room = el.dataset.room;
+        return this.openDialog({
+          mode: "confirm",
+          title: "Ruimte vrijgeven",
+          text: `${this.data.rooms[room].name} nu vrijgeven? ‘${e.title}’ eindigt dan direct in deze ruimte.`,
+          action: "release",
+          payload: { id: e.id, key: e.key, room, expected_end: e.ends[room] },
+          button: "Vrijgeven",
+          done: "Ruimte vrijgegeven.",
+          after: s,
+          back: s,
+        });
+      }
+      case "confirm": {
+        await this.busy(() => this.mutate(s.action, s.payload));
+        if (s.after) {
+          this.openDialog(s.after);
+          this.alert(s.done);
+        } else {
+          this.closeDialog();
+          this.toast(s.done);
+        }
+        return;
+      }
+      case "room-add":
+        return this.openDialog({ mode: "room", back: { mode: "rooms" } });
+      case "room-edit":
+        return this.openDialog({ mode: "room", id: el.dataset.room, back: { mode: "rooms" } });
+      case "archive": {
+        const room = this.data.rooms[el.dataset.room];
+        return this.openDialog({
+          mode: "confirm",
+          title: "Buiten gebruik stellen",
+          text: `${room.name} buiten gebruik stellen? Eerdere boekingen blijven zichtbaar en je kunt de ruimte later herstellen.`,
+          action: "archive",
+          payload: { id: el.dataset.room },
+          button: "Buiten gebruik stellen",
+          done: `${room.name} staat buiten gebruik.`,
+          after: { mode: "rooms" },
+          back: { mode: "rooms" },
+        });
+      }
+    }
+  }
+
+  onChange(ev) {
+    const t = ev.target;
+    if (t.name === "jump") {
+      if (t.value) {
+        this.focusDay = t.value;
+        this.followToday = false;
+        this.renderToolbar();
+        this.refresh();
+      }
       return;
     }
-    this.seq++;
-    if (a === "close") {
-      this.panel = "";
+    const form = t.form;
+    if (form?.dataset.form !== "booking") return;
+    if (t.name === "kind" && !this.dlg.id && !this.dlg.touchedRepeat) {
+      form.querySelector(`[name=repeat][value=${t.value === "opkomst" ? "weekly" : "once"}]`).checked = true;
+      this.syncRepeat(form);
+    }
+    if (t.name === "repeat") {
+      this.dlg.touchedRepeat = true;
+      this.syncRepeat(form);
+    }
+    if (t.name === "room") {
+      const goal = form.elements["goal_" + t.value];
+      goal.disabled = !t.checked;
+      if (t.checked) goal.select();
+    }
+    if (t.name === "start" && t.value) form.elements.end.value = wallAdd(t.value, Number(form.dataset.duration) || 120);
+    if (t.name === "end" && t.value && form.elements.start.value) {
+      const minutes = wallDiff(form.elements.start.value, t.value);
+      if (minutes > 0) form.dataset.duration = minutes;
+    }
+    this.syncEndHint(form);
+    this.scheduleCheck(form);
+  }
+
+  async onSubmit(form) {
+    if (form.dataset.form === "booking") return this.saveBooking(form);
+    if (form.dataset.form === "room") return this.saveRoom(form);
+    if (form.dataset.form === "scope") return this.chooseScope(form);
+  }
+
+  defaultDate() {
+    if (this.view === "day") return this.focusDay;
+    const today = this.today();
+    return this.inRange(today) ? today : this.first || this.focusDay;
+  }
+
+  openSlot(el, ev) {
+    const room = el.dataset.room;
+    if (room && this.data.rooms[room]?.archived) return;
+    let time = "19:00";
+    if (el.classList.contains("timeline")) {
+      const rect = el.getBoundingClientRect();
+      const h0 = Number(el.dataset.h0);
+      const h1 = Number(el.dataset.h1);
+      let m = h0 * 60 + ((ev.clientX - rect.left) / rect.width) * (h1 - h0) * 60;
+      m = Math.max(0, Math.min(22 * 60, Math.floor(m / 30) * 30));
+      time = `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
+    }
+    return this.openDialog({ mode: "booking", room, date: el.dataset.date, time });
+  }
+
+  async mutate(action, payload, preview = false) {
+    const result = await this._hass.callWS({ type: "scouting_planner/change", action, payload, preview });
+    if (!preview) await this.refresh();
+    return result;
+  }
+
+  async busy(task) {
+    if (this.pending) throw new Error("Even geduld, de vorige actie loopt nog.");
+    this.pending = true;
+    const buttons = [...this.dialog.querySelectorAll("button:not(:disabled)")];
+    buttons.forEach((b) => (b.disabled = true));
+    this.dialog.classList.add("busy");
+    try {
+      return await task();
+    } finally {
+      this.pending = false;
+      this.dialog.classList.remove("busy");
+      buttons.forEach((b) => (b.disabled = false));
+    }
+  }
+
+  fail(err) {
+    if (this.dialog?.open) this.alert(message(err), "error");
+    else this.toast(message(err), "error");
+  }
+
+  toast(text, kind = "ok") {
+    const el = this.shadowRoot.querySelector(".toast");
+    if (!el) return;
+    el.textContent = text;
+    el.className = "toast " + kind;
+    el.hidden = false;
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => (el.hidden = true), kind === "error" ? 8000 : 3500);
+  }
+
+  alert(text, kind = "ok") {
+    const el = this.dialog.querySelector(".dlg-alert");
+    if (!el) return this.toast(text, kind);
+    el.textContent = text;
+    el.className = "dlg-alert " + kind;
+    el.hidden = false;
+  }
+
+  // ---------- dialogen ----------
+  find(s) {
+    return this.data?.events.find((e) => e.id === s?.id && e.key === s?.key);
+  }
+
+  openDetail(id, key, room) {
+    const e = this.find({ id, key });
+    if (!e) return;
+    return this.openDialog({ mode: "detail", id, key, room: room || Object.keys(e.rooms)[0] });
+  }
+
+  openDialog(state) {
+    this.dlg = state;
+    this.renderDialog();
+    if (!this.dialog.open) this.dialog.showModal();
+    (this.dialog.querySelector("[autofocus]") || this.dialog.querySelector(".dlg-head .btn")).focus();
+  }
+
+  closeDialog() {
+    if (this.dialog?.open) this.dialog.close();
+  }
+
+  // Werk de inhoud bij na nieuwe gegevens, maar laat formulieren met invoer met rust.
+  syncDialog() {
+    if (this.dialog?.open && ["detail", "rooms"].includes(this.dlg?.mode)) this.renderDialog();
+  }
+
+  renderDialog() {
+    const views = {
+      detail: this.detailView,
+      scope: this.scopeView,
+      confirm: this.confirmView,
+      booking: this.bookingView,
+      rooms: this.roomsView,
+      room: this.roomView,
+    };
+    this.dialog.innerHTML = flat(views[this.dlg.mode].call(this, this.dlg));
+    if (this.dlg.mode === "booking") {
+      const form = this.dialog.querySelector("form");
+      this.syncRepeat(form);
+      this.syncEndHint(form);
+      this.scheduleCheck(form);
+    }
+  }
+
+  frame({ title, body, foot, pill = "", form = "" }) {
+    const inner = html`<header class="dlg-head">${pill}<h2 id="dlg-title">${title}</h2><button type="button" class="btn icon ghost" data-action="close" aria-label="Sluiten">✕</button></header><div class="dlg-body">${body}</div><div class="dlg-alert" role="alert" hidden></div><footer class="dlg-foot">${foot}</footer>`;
+    return form ? html`<form class="dlg-wrap" ${raw(form)}>${inner}</form>` : html`<div class="dlg-wrap">${inner}</div>`;
+  }
+
+  whenText(e) {
+    const s = this.local(e.start);
+    const t = this.local(e.end);
+    const startDay = s.slice(0, 10);
+    if (startDay === this.local(e.end - 1).slice(0, 10) || this.span(e, e.end)[1] === startDay)
+      return `${cap(longDay(startDay))} · ${s.slice(11)}–${t.slice(11)}`;
+    return `${cap(shortDay(startDay))} ${s.slice(11)} – ${shortDay(t.slice(0, 10))} ${t.slice(11)}`;
+  }
+
+  detailView(s) {
+    const e = this.find(s);
+    const close = html`<button type="button" class="btn" data-action="close">Sluiten</button>`;
+    if (!e)
+      return this.frame({ title: "Boeking", body: html`<p>Deze boeking staat niet meer in de planning.</p>`, foot: close });
+    const now = this.now();
+    const startDay = this.local(e.start).slice(0, 10);
+    const repeat = e.weekly
+      ? `Elke ${WEEKDAY_NAMES[weekday(startDay)]}${e.until ? " t/m " + dayText(e.until, { day: "numeric", month: "long", year: "numeric" }) : ""}`
+      : "Eenmalig";
+    const rooms = Object.entries(e.rooms).map(([r, goal]) => {
+      const end = e.ends[r];
+      const active = e.start <= now && now < end;
+      const endText = this.local(end).slice(0, 10) === startDay ? this.local(end).slice(11) : `${shortDay(this.local(end).slice(0, 10))} ${this.local(end).slice(11)}`;
+      const note = end > e.end ? " (verlengd)" : end < e.end ? " (vrijgegeven)" : "";
+      const limit = end + 1800 - e.end > MAX_EXTENSION;
+      return html`<li><div class="info"><strong>${this.data.rooms[r]?.name ?? r}</strong><span class="muted">${degrees(goal)} · tot ${endText}${note}</span></div>${
+        active
+          ? html`<div class="row-actions"><button type="button" class="btn" data-action="extend" data-room="${r}" ${limit ? "disabled" : ""} title="${limit ? "Maximaal 12 uur verlengen" : `Verleng tot ${this.local(end + 1800).slice(11)}`}">+30 min</button><button type="button" class="btn danger" data-action="release" data-room="${r}">Vrijgeven</button></div>`
+          : ""
+      }</li>`;
+    });
+    const future = e.start >= now;
+    const past = this.lastEnd(e) <= now;
+    const foot = future
+      ? html`<button type="button" class="btn danger" data-action="cancel">Afzeggen…</button><span class="spacer"></span>${close}<button type="button" class="btn primary" data-action="edit" autofocus>Wijzigen…</button>`
+      : html`<span class="hint">${past ? "Deze boeking is afgelopen." : "Een lopende boeking kun je per ruimte verlengen of vrijgeven."}</span><span class="spacer"></span>${close}`;
+    return this.frame({
+      title: e.title,
+      pill: html`<span class="pill ${e.kind}">${e.kind === "verhuur" ? "Verhuur" : "Opkomst"}</span>`,
+      body: html`<dl class="meta"><dt>Wanneer</dt><dd>${this.whenText(e)}</dd><dt>Herhaling</dt><dd>${repeat}</dd><dt>Gebruik</dt><dd>${e.shared ? "Delen toegestaan" : "Exclusief"}</dd>${e.owner_name ? html`<dt>Aangemaakt door</dt><dd>${e.owner_name}</dd>` : ""}</dl><h3 class="section">Ruimtes</h3><ul class="rooms-list">${rooms}</ul>`,
+      foot,
+    });
+  }
+
+  scopeView(s) {
+    const e = this.find(s);
+    if (!e) return this.detailView(s);
+    const day = shortDay(this.local(e.start).slice(0, 10));
+    const edit = s.purpose === "edit";
+    const options = edit
+      ? [
+          ["one", `Alleen ${day}`, "De andere weken blijven zoals ze zijn."],
+          ["future", `${cap(day)} en volgende weken`, "Eerdere weken en losse uitzonderingen blijven behouden."],
+        ]
+      : [
+          ["one", `Alleen ${day} afzeggen`, "De reeks gaat de week erna gewoon door."],
+          ["future", `Reeks vanaf ${day} stoppen`, "Deze en alle volgende weken vervallen."],
+        ];
+    return this.frame({
+      title: edit ? `‘${e.title}’ wijzigen` : `‘${e.title}’ afzeggen`,
+      form: 'data-form="scope"',
+      body: html`<div class="scope">${options.map(
+        ([value, label, help], i) =>
+          html`<label><input type="radio" name="scope" value="${value}" ${i === 0 ? "checked autofocus" : ""}><span>${label}<small>${help}</small></span></label>`,
+      )}</div>`,
+      foot: html`<button type="button" class="btn" data-action="back">Terug</button><button type="submit" class="btn primary ${edit ? "" : "danger"}">${edit ? "Verder" : "Afzeggen"}</button>`,
+    });
+  }
+
+  async chooseScope(form) {
+    const s = this.dlg;
+    const e = this.find(s);
+    const scope = new FormData(form).get("scope");
+    if (s.purpose === "edit") return this.openDialog({ mode: "booking", id: e.id, key: e.key, rev: e.rev, scope, back: s.back });
+    await this.busy(() => this.mutate("cancel", { id: e.id, key: e.key, scope, rev: e.rev }));
+    this.closeDialog();
+    this.toast(scope === "future" ? "Reeks gestopt." : "Opkomst afgezegd.");
+  }
+
+  confirmView(s) {
+    return this.frame({
+      title: s.title,
+      body: html`<p>${s.text}</p>`,
+      foot: html`<button type="button" class="btn" data-action="back">Terug</button><button type="button" class="btn primary danger" data-action="confirm" autofocus>${s.button}</button>`,
+    });
+  }
+
+  bookingView(s) {
+    const e = s.id ? this.find(s) : null;
+    if (s.id && !e) return this.detailView(s);
+    const kind = e?.kind ?? "opkomst";
+    const start = e ? this.local(e.start) : `${s.date}T${s.time || "19:00"}`;
+    const end = e ? this.local(e.end) : wallAdd(start, 120);
+    const goals = e ? e.rooms : s.room ? { [s.room]: 18 } : {};
+    const rooms = Object.entries(this.data.rooms).filter(([, r]) => !r.archived);
+    const title = !e
+      ? "Nieuwe boeking"
+      : s.scope === "future"
+        ? `‘${e.title}’: deze en volgende`
+        : `‘${e.title}’: alleen ${shortDay(start.slice(0, 10))}`;
+    const choice = (name, options, value) =>
+      html`<div class="choice" role="radiogroup">${options.map(
+        ([v, label]) => html`<label><input type="radio" name="${name}" value="${v}" ${v === value ? "checked" : ""}>${label}</label>`,
+      )}</div>`;
+    const weekly = e ? e.weekly : kind === "opkomst";
+    const repeat = !e
+      ? html`<div class="field"><span>Herhaling</span>${choice("repeat", [["once", "Eenmalig"], ["weekly", "Wekelijks"]], weekly ? "weekly" : "once")}</div>
+<label class="field until-field"><span>Laatste datum (optioneel)</span><input type="date" name="until"></label>`
+      : s.scope === "future"
+        ? html`<label class="field"><span>Laatste datum van de reeks (leeg = geen einde)</span><input type="date" name="until" value="${e.until || ""}" min="${start.slice(0, 10)}"></label>`
+        : "";
+    return this.frame({
+      title,
+      form: `data-form="booking" data-duration="${wallDiff(start, end)}"`,
+      body: html`<div class="fields">
+<label class="field"><span>Naam van de activiteit</span><input name="title" required maxlength="100" value="${e?.title ?? ""}" placeholder="Bijvoorbeeld Welpen of Verjaardag" autofocus></label>
+<div class="field"><span>Soort</span>${choice("kind", [["opkomst", "Opkomst"], ["verhuur", "Verhuur"]], kind)}</div>
+<div class="pair"><label class="field"><span>Begin</span><input type="datetime-local" name="start" required value="${start}"></label>
+<label class="field"><span>Einde</span><input type="datetime-local" name="end" required value="${end}"></label></div>
+<p class="hint end-hint" hidden></p>
+${repeat}
+<div class="field"><span class="legend">Ruimtes en temperatuur</span><div class="room-pick">${
+        rooms.length
+          ? rooms.map(
+              ([id, r]) =>
+                html`<label><input type="checkbox" name="room" value="${id}" ${id in goals ? "checked" : ""}><span>${r.name}</span><input type="number" name="goal_${id}" value="${goals[id] ?? 18}" min="5" max="30" step="0.5" aria-label="Temperatuur ${r.name}" ${id in goals ? "" : "disabled"}><span class="muted">°C</span></label>`,
+            )
+          : html`<p class="muted">Voeg eerst een ruimte toe.</p>`
+      }</div></div>
+<div class="field"><span>Gebruik</span>${choice("shared", [["no", "Exclusief"], ["yes", "Delen toegestaan"]], e?.shared ? "yes" : "no")}
+<p class="hint">Bij delen mag een andere gedeelde boeking tegelijk in dezelfde ruimte. Tijdens de overlap blijft de thermostaat staan zoals hij staat. Daarna geldt de temperatuur van de boeking die doorloopt.</p></div>
+</div>`,
+      foot: html`<p class="check" aria-live="polite"></p>${s.back ? html`<button type="button" class="btn" data-action="back">Terug</button>` : html`<button type="button" class="btn" data-action="close">Annuleren</button>`}<button type="submit" class="btn primary">Opslaan</button>`,
+    });
+  }
+
+  syncRepeat(form) {
+    const field = form.querySelector(".until-field");
+    if (field) field.hidden = form.elements.repeat.value !== "weekly";
+  }
+
+  syncEndHint(form) {
+    const hint = form.querySelector(".end-hint");
+    const start = form.elements.start.value;
+    const end = form.elements.end.value;
+    const other = start && end && end.slice(0, 10) !== start.slice(0, 10);
+    hint.hidden = !other;
+    if (other) hint.textContent = `Eindigt op ${longDay(end.slice(0, 10))}.`;
+  }
+
+  bookingPayload(form) {
+    const f = new FormData(form);
+    const s = this.dlg;
+    const p = {
+      title: String(f.get("title") || "").trim(),
+      kind: f.get("kind"),
+      start: f.get("start"),
+      end: f.get("end"),
+      rooms: Object.fromEntries(f.getAll("room").map((id) => [id, Number(f.get("goal_" + id))])),
+      shared: f.get("shared") === "yes",
+    };
+    if (!s.id) {
+      p.weekly = f.get("repeat") === "weekly";
+      p.until = p.weekly ? f.get("until") || null : null;
+    } else {
+      Object.assign(p, { id: s.id, key: s.key, scope: s.scope, rev: s.rev });
+      if (s.scope === "future") p.until = f.get("until") || null;
+    }
+    return p;
+  }
+
+  scheduleCheck(form) {
+    clearTimeout(this.checkTimer);
+    this.checkTimer = setTimeout(() => this.liveCheck(form), 450);
+  }
+
+  // Controleer overlap tijdens het invullen, zonder op te slaan.
+  async liveCheck(form) {
+    if (!form.isConnected || this.dlg?.mode !== "booking") return;
+    const out = form.querySelector(".check");
+    const p = this.bookingPayload(form);
+    const seq = ++this.checkSeq;
+    if (!Object.keys(p.rooms).length || !p.start || !p.end) {
+      out.className = "check";
+      out.textContent = "";
+      return;
+    }
+    try {
+      const result = await this.mutate(p.id ? "edit" : "create", { ...p, title: p.title || "Controle" }, true);
+      if (seq !== this.checkSeq) return;
+      out.className = "check ok";
+      out.textContent = result.shared_rooms.length
+        ? `Past in de planning. Gedeeld gebruik in ${result.shared_rooms.join(", ")}.`
+        : "Past in de planning.";
+    } catch (err) {
+      if (seq !== this.checkSeq) return;
+      out.className = "check warn";
+      out.textContent = message(err);
+    }
+  }
+
+  async saveBooking(form) {
+    const p = this.bookingPayload(form);
+    if (!Object.keys(p.rooms).length) return this.alert("Selecteer minimaal één ruimte.", "error");
+    try {
+      await this.busy(() => this.mutate(p.id ? "edit" : "create", p));
+    } catch (err) {
+      if (err?.code !== "stale") throw err;
       await this.refresh();
-      return;
+      const fresh = this.find(p);
+      if (fresh) this.dlg.rev = fresh.rev;
+      return this.alert(`${message(err)} Controleer je invoer en klik nogmaals op Opslaan.`, "warn");
     }
-    if (a === "detail") {
-      this.selected = this.data.events[Number(b.dataset.i)];
-      this.room = b.dataset.room;
+    this.closeDialog();
+    const date = p.start.slice(0, 10);
+    if (!this.inRange(date)) {
+      this.focusDay = date;
+      this.followToday = false;
+      this.renderToolbar();
+      await this.refresh();
     }
-    if (a === "room") this.room = b.dataset.room || "";
-    if (a === "new") this.selected = null;
-    this.scope = a === "future" ? "future" : "one";
-    this.panel = ["edit", "future", "new"].includes(a) ? "booking" : a;
-    this.note("");
-    this.showPanel();
+    this.toast(p.id ? "Wijziging opgeslagen." : "Boeking opgeslagen.");
+  }
+
+  roomsView() {
+    const entries = Object.entries(this.data.rooms);
+    const name = (entity) => this._hass.states[entity]?.attributes?.friendly_name || entity;
+    const item = ([id, r]) =>
+      html`<li><div class="info"><strong>${r.name}</strong><span class="muted">Basis ${degrees(r.idle)} · voorverwarmen ${r.preheat} min · ${r.climate ? name(r.climate) : "geen thermostaat"}</span></div><div class="row-actions">${
+        r.archived
+          ? html`<button type="button" class="btn" data-action="room-edit" data-room="${id}">Herstellen</button>`
+          : html`<button type="button" class="btn" data-action="room-edit" data-room="${id}">Wijzigen</button><button type="button" class="btn ghost danger" data-action="archive" data-room="${id}">Buiten gebruik</button>`
+      }</div></li>`;
+    const active = entries.filter(([, r]) => !r.archived);
+    const archived = entries.filter(([, r]) => r.archived);
+    return this.frame({
+      title: "Ruimtes",
+      body: html`<p class="hint">${this.data.control ? "Thermostaatbesturing staat aan." : "Simulatie: thermostaten worden niet aangestuurd."} Wijzigen via Instellingen › Apparaten &amp; diensten › Scouting Ruimteplanner › Configureren.</p>
+${active.length ? html`<ul class="rooms-list" style="margin-top:12px">${active.map(item)}</ul>` : html`<p>Nog geen ruimtes.</p>`}
+${archived.length ? html`<h3 class="section">Buiten gebruik</h3><ul class="rooms-list">${archived.map(item)}</ul>` : ""}`,
+      foot: html`<button type="button" class="btn" data-action="close">Sluiten</button><button type="button" class="btn primary" data-action="room-add" autofocus>+ Ruimte toevoegen</button>`,
+    });
+  }
+
+  roomView(s) {
+    const r = s.id ? this.data.rooms[s.id] : { name: "", idle: 14, preheat: 0, climate: "" };
+    const linked = Object.fromEntries(
+      Object.entries(this.data.rooms)
+        .filter(([id, room]) => id !== s.id && !room.archived && room.climate)
+        .map(([, room]) => [room.climate, room.name]),
+    );
+    const name = (entity) => this._hass.states[entity]?.attributes?.friendly_name || entity;
+    const climates = [
+      ...new Set([...Object.keys(this._hass.states).filter((k) => k.startsWith("climate.")), ...(r.climate ? [r.climate] : [])]),
+    ].sort((a, b) => name(a).localeCompare(name(b), "nl"));
+    return this.frame({
+      title: !s.id ? "Ruimte toevoegen" : r.archived ? `${r.name} herstellen` : `${r.name} wijzigen`,
+      form: 'data-form="room"',
+      body: html`<div class="fields">
+<label class="field"><span>Naam</span><input name="name" required maxlength="100" value="${r.name}" autofocus></label>
+<div class="pair"><label class="field"><span>Basistemperatuur (°C)</span><input type="number" name="idle" min="5" max="30" step="0.5" required value="${r.idle}"></label>
+<label class="field"><span>Voorverwarmen (minuten)</span><input type="number" name="preheat" min="0" max="360" step="5" required value="${r.preheat}"></label></div>
+<label class="field"><span>Thermostaat</span><select name="climate"><option value="">Geen thermostaat</option>${climates.map(
+        (c) =>
+          html`<option value="${c}" ${c === r.climate ? "selected" : ""} ${linked[c] ? "disabled" : ""}>${name(c)}${linked[c] ? ` (gekoppeld aan ${linked[c]})` : ""}</option>`,
+      )}</select></label>
+<p class="hint">De basistemperatuur geldt als er geen boeking is. Met voorverwarmen zet de planner de thermostaat zoveel minuten vóór de start alvast op de temperatuur van de boeking.</p>
+</div>`,
+      foot: html`<button type="button" class="btn" data-action="back">Terug</button><button type="submit" class="btn primary">${r.archived ? "Herstellen" : "Opslaan"}</button>`,
+    });
+  }
+
+  async saveRoom(form) {
+    const f = Object.fromEntries(new FormData(form));
+    await this.busy(() =>
+      this.mutate("room", {
+        id: this.dlg.id || null,
+        name: f.name,
+        idle: Number(f.idle),
+        preheat: Number(f.preheat),
+        climate: f.climate,
+      }),
+    );
+    this.openDialog({ mode: "rooms" });
+    this.alert(`${f.name.trim()} opgeslagen.`);
   }
 }
-if (!customElements.get("scouting-ruimteplanner"))
-  customElements.define("scouting-ruimteplanner", ScoutingPlanner);
+
+if (!customElements.get(TAG)) customElements.define(TAG, ScoutingPlanner);
 window.customCards = window.customCards || [];
-if (!window.customCards.some((card) => card.type === "scouting-ruimteplanner")) {
+if (!window.customCards.some((card) => card.type === TAG)) {
   window.customCards.push({
-    type: "scouting-ruimteplanner",
+    type: TAG,
     name: "Scouting Ruimteplanner",
-    description: "Plan opkomsten en verhuur per ruimte.",
+    description: "Plan opkomsten en verhuur per ruimte, met dag-, week- en maandweergave.",
+    documentationURL: "https://github.com/Timminater/scouting-planner",
   });
 }

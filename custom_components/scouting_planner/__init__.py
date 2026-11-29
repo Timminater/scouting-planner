@@ -1,19 +1,27 @@
 """Scouting's independent room calendar."""
 
+import logging
 from pathlib import Path
 
 import voluptuous as vol
 from homeassistant.components import frontend, websocket_api
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import callback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_utc_time_change
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
-from .runtime import DOMAIN, Runtime
+from .planner import Invalid, Stale
+from .runtime import DOMAIN, SIGNAL, Runtime
 
 PLATFORMS = ["sensor"]
 CARD_PATH = "/scouting-planner/card.js"
+ACTIONS = ("room", "archive", "create", "edit", "cancel", "extend", "release")
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup(hass, config):
@@ -28,6 +36,7 @@ async def async_setup(hass, config):
     )
     websocket_api.async_register_command(hass, ws_view)
     websocket_api.async_register_command(hass, ws_change)
+    websocket_api.async_register_command(hass, ws_subscribe)
     websocket_api.async_register_command(hass, ws_scheduler_migration)
     return True
 
@@ -39,7 +48,10 @@ async def async_setup_entry(hass, entry):
     runtime = Runtime(hass, entry, zone)
     stored = await runtime.store.async_load()
     if stored is not None:
+        stored.pop("roles", None)  # Roles were removed in 0.4: every HA user manages.
         runtime.data = stored
+    runtime.control_state = await runtime.control_store.async_load() or {}
+    runtime._control_active = runtime.control
     hass.data[DOMAIN] = runtime
     await runtime.tick(dt_util.utcnow())
     entry.async_on_unload(async_track_utc_time_change(hass, runtime.tick, second=0))
@@ -52,17 +64,12 @@ async def async_setup_entry(hass, entry):
 
     async def extend(call):
         user_id = call.context.user_id
-        user = await hass.auth.async_get_user(user_id) if user_id else None
         try:
             await runtime.mutate(
-                "extend",
-                dict(call.data),
-                user_id,
-                bool(user and user.is_admin),
-                panel=user_id is None,
+                "extend", dict(call.data), user_id, panel=user_id is None
             )
-        except (ValueError, KeyError, TypeError) as err:
-            raise HomeAssistantError(str(err)) from err
+        except Invalid as err:
+            raise ServiceValidationError(str(err)) from err
 
     hass.services.async_register(
         DOMAIN,
@@ -90,47 +97,95 @@ async def async_unload_entry(hass, entry):
     return False
 
 
+def _runtime(hass, connection, msg):
+    runtime = hass.data.get(DOMAIN)
+    if runtime is None:
+        connection.send_error(
+            msg["id"], "unavailable", "De Ruimteplanner is nog niet geladen."
+        )
+    return runtime
+
+
+def _send_failure(connection, msg, err):
+    if isinstance(err, Stale):
+        connection.send_error(msg["id"], "stale", str(err))
+    elif isinstance(err, Invalid):
+        connection.send_error(msg["id"], "invalid", str(err))
+    else:
+        _LOGGER.debug("Ongeldige aanvraag %s: %r", msg.get("type"), err)
+        connection.send_error(
+            msg["id"], "invalid_request", "Ongeldige aanvraag. Vernieuw de pagina."
+        )
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): DOMAIN + "/view",
         vol.Required("start"): str,
-        vol.Required("days"): vol.In([1, 7]),
+        vol.Required("days"): vol.All(int, vol.Range(min=1, max=42)),
     }
 )
 @websocket_api.async_response
 async def ws_view(hass, connection, msg):
+    runtime = _runtime(hass, connection, msg)
+    if runtime is None:
+        return
+    names = {user.id: user.name for user in await hass.auth.async_get_users()}
     try:
-        result = hass.data[DOMAIN].view(
-            msg["start"], msg["days"], connection.user.id, connection.user.is_admin
-        )
-        connection.send_result(msg["id"], result)
+        result = runtime.view(msg["start"], msg["days"], names)
     except (KeyError, ValueError, TypeError, OverflowError) as err:
-        connection.send_error(msg["id"], "invalid_request", str(err))
+        _send_failure(connection, msg, err)
+    else:
+        connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): DOMAIN + "/change",
-        vol.Required("action"): str,
+        vol.Required("action"): vol.In(ACTIONS),
         vol.Required("payload"): dict,
-        vol.Required("version"): int,
+        vol.Optional("version"): int,  # Sent by cards before 0.4; edits now use "rev".
         vol.Optional("preview", default=False): bool,
     }
 )
 @websocket_api.async_response
 async def ws_change(hass, connection, msg):
+    runtime = _runtime(hass, connection, msg)
+    if runtime is None:
+        return
     try:
-        result = await hass.data[DOMAIN].mutate(
+        result = await runtime.mutate(
             msg["action"],
             msg["payload"],
             connection.user.id,
-            connection.user.is_admin,
-            msg["version"],
             preview=msg["preview"],
         )
-        connection.send_result(msg["id"], result)
     except (KeyError, ValueError, TypeError, OverflowError) as err:
-        connection.send_error(msg["id"], "invalid_request", str(err))
+        _send_failure(connection, msg, err)
+    else:
+        connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({vol.Required("type"): DOMAIN + "/subscribe"})
+@callback
+def ws_subscribe(hass, connection, msg):
+    """Push the plan revision and room states after every recalculation."""
+    if _runtime(hass, connection, msg) is None:
+        return
+
+    @callback
+    def forward():
+        runtime = hass.data.get(DOMAIN)
+        if runtime is not None:
+            connection.send_message(
+                websocket_api.event_message(msg["id"], runtime.summary())
+            )
+
+    connection.subscriptions[msg["id"]] = async_dispatcher_connect(
+        hass, SIGNAL, forward
+    )
+    connection.send_result(msg["id"])
+    forward()
 
 
 @websocket_api.websocket_command(
@@ -145,11 +200,8 @@ async def ws_scheduler_migration(hass, connection, msg):
     if not connection.user.is_admin:
         connection.send_error(msg["id"], "unauthorized", "Alleen voor HA-beheerders.")
         return
-    runtime = hass.data.get(DOMAIN)
+    runtime = _runtime(hass, connection, msg)
     if runtime is None:
-        connection.send_error(
-            msg["id"], "unavailable", "De Ruimteplanner is nog niet geladen."
-        )
         return
     try:
         result = await runtime.scheduler_migration(

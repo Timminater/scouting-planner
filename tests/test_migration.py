@@ -213,7 +213,7 @@ class MigrationTests(unittest.TestCase):
         row.append(dict(row[0], source=row[0]["source"] + "/overlap", title="Botsing"))
         script.save(self.path, plan)
         before = domain.fingerprint(self.ha.data)
-        with self.assertRaisesRegex(planner.Invalid, "al geboekt"):
+        with self.assertRaisesRegex(planner.Invalid, "dubbel geboekt"):
             self.migration.import_plan()
         self.assertEqual(domain.fingerprint(self.ha.data), before)
 
@@ -315,7 +315,7 @@ class MigrationTests(unittest.TestCase):
             "shared": False,
         }
         self.ha.data = planner.change(
-            self.ha.data, "create", booking, "admin", True, self.ha.now, ZONE
+            self.ha.data, "create", booking, "admin", self.ha.now, ZONE
         )
         before = domain.fingerprint(self.ha.data)
         self.ha.fail_at = ("planner", False)
@@ -358,7 +358,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         now = datetime(2027, 2, 2, 12, tzinfo=ZONE)
-        store = SimpleNamespace(async_save=AsyncMock())
+        store = SimpleNamespace(async_save=AsyncMock(), async_delay_save=lambda *_: None)
         ha_modules = {
             "homeassistant.helpers.storage": SimpleNamespace(Store=lambda *_: store),
             "homeassistant.helpers.dispatcher": SimpleNamespace(
@@ -464,7 +464,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     "weekly": False,
                 },
                 "admin",
-                True,
                 int(now.timestamp()),
                 ZONE,
             )

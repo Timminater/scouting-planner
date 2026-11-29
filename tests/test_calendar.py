@@ -29,7 +29,7 @@ class CalendarTests(unittest.TestCase):
         self.b = list(self.data["rooms"])[1]
 
     def add(self, action, **p):
-        self.data = planner.change(self.data, action, p, "alice", True, self.now, Z)
+        self.data = planner.change(self.data, action, p, "alice", self.now, Z)
 
     def book(self, start="2027-01-08T19:00", end="2027-01-08T21:00", **p):
         self.add(
@@ -70,7 +70,7 @@ class CalendarTests(unittest.TestCase):
     def test_unbounded_future_conflict_multiroom_is_atomic(self):
         self.book()
         before = json.dumps(self.data)
-        with self.assertRaisesRegex(planner.Invalid, "al geboekt"):
+        with self.assertRaisesRegex(planner.Invalid, "dubbel geboekt"):
             self.book(
                 "2047-01-04T20:00",
                 "2047-01-04T22:00",
@@ -79,12 +79,11 @@ class CalendarTests(unittest.TestCase):
             )
         self.assertEqual(json.dumps(self.data), before)
 
-    def test_shared_room_requires_equal_temperature_and_consent(self):
+    def test_sharing_needs_consent_of_both_but_not_equal_temperature(self):
         self.book(shared=True, rooms={self.a: 18, self.b: 16})
-        self.book(shared=True, rooms={self.b: 16})
-        for shared, goal in [(False, 16), (True, 17)]:
-            with self.assertRaises(planner.Invalid):
-                self.book(shared=shared, rooms={self.b: goal})
+        self.book(shared=True, rooms={self.b: 19})
+        with self.assertRaisesRegex(planner.Invalid, "dubbel geboekt"):
+            self.book(shared=False, rooms={self.b: 16})
 
     def test_split_preserves_cancelled_and_moved_week(self):
         sid = self.book(rooms={self.a: 18, self.b: 17})
@@ -141,28 +140,26 @@ class CalendarTests(unittest.TestCase):
             e["ends"], {self.a: p["expected_end"] + 1800, self.b: p["expected_end"]}
         )
 
-    def test_extension_limit_and_following_booking(self):
+    def test_extension_limit_is_twelve_hours_after_planned_end(self):
         sid = self.book("2027-01-08T07:00", "2027-01-08T18:30", weekly=False)
         self.now = epoch("2027-01-08T18:15")
-        p = dict(
-            id=sid,
-            key="2027-01-08",
-            room=self.a,
-            expected_end=epoch("2027-01-08T18:30"),
-        )
-        self.add("extend", **p)
+        end = epoch("2027-01-08T18:30")
+        for _ in range(24):
+            self.add("extend", id=sid, key="2027-01-08", room=self.a, expected_end=end)
+            end += 1800
+        self.assertEqual(end, epoch("2027-01-09T06:30"))
         with self.assertRaisesRegex(planner.Invalid, "12 uur"):
-            self.add("extend", **{**p, "expected_end": p["expected_end"] + 1800})
-        sid = self.book("2027-01-09T10:00", "2027-01-09T11:00", weekly=False)
-        self.book("2027-01-09T11:15", "2027-01-09T12:15", weekly=False)
-        self.now = epoch("2027-01-09T10:30")
-        with self.assertRaisesRegex(planner.Invalid, "al geboekt"):
+            self.add("extend", id=sid, key="2027-01-08", room=self.a, expected_end=end)
+        sid = self.book("2027-01-10T10:00", "2027-01-10T11:00", weekly=False)
+        self.book("2027-01-10T11:15", "2027-01-10T12:15", weekly=False)
+        self.now = epoch("2027-01-10T10:30")
+        with self.assertRaisesRegex(planner.Invalid, "dubbel geboekt"):
             self.add(
                 "extend",
                 id=sid,
-                key="2027-01-09",
+                key="2027-01-10",
                 room=self.a,
-                expected_end=epoch("2027-01-09T11:00"),
+                expected_end=epoch("2027-01-10T11:00"),
             )
 
     def test_dst_and_inclusive_last_day(self):
@@ -183,7 +180,7 @@ class CalendarTests(unittest.TestCase):
             scope="one",
             **{**old, "start": "2037-12-01T23:00", "end": "2037-12-02T01:00"},
         )
-        with self.assertRaisesRegex(planner.Invalid, "al geboekt"):
+        with self.assertRaisesRegex(planner.Invalid, "dubbel geboekt"):
             self.book("2037-12-02T00:00", "2037-12-02T01:15", weekly=False)
 
     def test_archive_finds_moved_exception_after_series_ended(self):
@@ -208,51 +205,70 @@ class CalendarTests(unittest.TestCase):
         self.add("cancel", id=sid, key="2027-01-15", scope="one")
         self.add("archive", id=self.b)
 
-    def test_rental_request_needs_approval_and_only_extends_selected_room(self):
-        self.add("role", user="huurder", role="tenant")
-        payload = dict(
-            title="Verhuur",
-            kind="verhuur",
-            start="2027-01-02T10:00",
-            end="2027-01-02T12:00",
-            shared=False,
-            rooms={self.a: 19, self.b: 16},
+    def test_wall_display_may_only_extend(self):
+        sid = self.book(weekly=False)
+        self.now = epoch("2027-01-08T20:00")
+        selection = dict(
+            id=sid, key="2027-01-08", room=self.a, expected_end=epoch("2027-01-08T21:00")
         )
-
-        def tenant(action, p):
-            return planner.change(self.data, action, p, "huurder", False, self.now, Z)
-
-        self.data = tenant("create", payload)
-        sid = next(iter(self.data["series"]))
-        self.now = epoch("2027-01-02T11:00")
-        end = epoch(payload["end"])
-        selection = dict(id=sid, key="2027-01-02", room=self.a, expected_end=end)
-        self.data = tenant("request", selection)
-        with self.assertRaises(planner.Invalid):
-            tenant("extend", selection)
-        self.add("extend", **selection)
-        active = planner.event(
-            self.data["series"][sid], planner.day(selection["key"]), Z
+        for action in ("release", "cancel", "room"):
+            with self.assertRaisesRegex(planner.Invalid, "alleen verlengen"):
+                planner.change(self.data, action, selection, None, self.now, Z, panel=True)
+        self.data = planner.change(
+            self.data, "extend", selection, None, self.now, Z, panel=True
         )
-        self.assertEqual(active["requests"], [])
-        self.assertEqual(active["ends"], {self.a: end + 1800, self.b: end})
+        e = self.at("2027-01-08T20:00", "2027-01-08T20:01")[0]
+        self.assertEqual(e["ends"][self.a], selection["expected_end"] + 1800)
 
-    def test_roles_checked_by_backend(self):
-        p = {"name": "Andere ruimte", "idle": 12}
-        with self.assertRaises(planner.Invalid):
-            planner.change(self.data, "room", p, "visitor", False, self.now, Z)
+    def test_stale_revision_is_refused(self):
         sid = self.book()
-        self.add("role", user="stranger", role="lead")
-        with self.assertRaises(planner.Invalid):
-            planner.change(
-                self.data,
-                "cancel",
-                {"id": sid, "key": "2027-01-08"},
-                "stranger",
-                False,
-                self.now,
-                Z,
+        old = planner.revision(self.data["series"][sid])
+        self.now = epoch("2027-01-08T20:00")
+        self.add(
+            "extend", id=sid, key="2027-01-08", room=self.a,
+            expected_end=epoch("2027-01-08T21:00"),
+        )
+        with self.assertRaises(planner.Stale):
+            self.add("cancel", id=sid, key="2027-01-15", scope="one", rev=old)
+        fresh = planner.revision(self.data["series"][sid])
+        self.add("cancel", id=sid, key="2027-01-15", scope="one", rev=fresh)
+        self.assertEqual(self.at("2027-01-15T00:00", "2027-01-16T00:00"), [])
+
+    def test_future_edit_can_set_last_date(self):
+        sid = self.book()
+        old = {
+            **self.data["series"][sid]["spec"],
+            "start": "2027-01-15T19:00",
+            "end": "2027-01-15T21:00",
+        }
+        self.add("edit", id=sid, key="2027-01-15", scope="future", until="2027-01-29", **old)
+        starts = [
+            datetime.fromtimestamp(e["start"], Z).date().isoformat()
+            for e in self.at("2027-01-01T00:00", "2027-03-01T00:00")
+        ]
+        self.assertEqual(starts, ["2027-01-08", "2027-01-15", "2027-01-22", "2027-01-29"])
+        with self.assertRaisesRegex(planner.Invalid, "vóór deze datum"):
+            sid = list(self.data["series"])[-1]
+            self.add(
+                "edit", id=sid, key="2027-01-22", scope="future", until="2027-01-01",
+                **{**old, "start": "2027-01-22T19:00", "end": "2027-01-22T21:00"},
             )
+
+    def test_weekly_activity_must_be_shorter_than_a_week(self):
+        with self.assertRaisesRegex(planner.Invalid, "korter dan een week"):
+            self.book("2027-01-08T19:00", "2027-01-15T19:00")
+        self.book("2027-01-08T19:00", "2027-01-15T19:00", weekly=False)
+
+    def test_history_does_not_block_or_slow_new_bookings(self):
+        # A conflict in the past (e.g. from data before a rule change) is no longer checked.
+        sid = self.book(weekly=False)
+        legacy = json.loads(json.dumps(self.data["series"][sid]))
+        legacy["id"] = "legacy"
+        self.data["series"]["legacy"] = legacy
+        self.now = epoch("2027-02-01T12:00")
+        self.book("2027-02-05T19:00", "2027-02-05T21:00", weekly=False)
+        with self.assertRaisesRegex(planner.Invalid, "‘Welpen’ en ‘Welpen’"):
+            self.book("2027-02-05T20:00", "2027-02-05T22:00", weekly=False)
 
 
 if __name__ == "__main__":

@@ -2,16 +2,23 @@
 
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta
+from hashlib import sha256
+import json
 from math import isfinite
 import re
 from uuid import uuid4
 
 DAY = timedelta(days=1)
 WEEK = 7 * DAY
+MAX_EXTENSION = 12 * 3600  # Seconds beyond the planned end of one occurrence.
 
 
 class Invalid(ValueError):
     """A user-facing validation error."""
+
+
+class Stale(Invalid):
+    """The booking changed after the client read it."""
 
 
 def require(ok, message):
@@ -24,19 +31,40 @@ def uid():
 
 
 def initial():
-    return {"version": 0, "rooms": {}, "series": {}, "roles": {}}
+    return {"version": 0, "rooms": {}, "series": {}}
+
+
+def revision(series):
+    """Short fingerprint of one series, used for optimistic edits."""
+    raw = json.dumps(series, sort_keys=True, separators=(",", ":"))
+    return sha256(raw.encode()).hexdigest()[:12]
+
+
+def field(p, name):
+    require(isinstance(p, dict) and name in p, f"Ontbrekend veld: {name}.")
+    return p[name]
 
 
 def day(value):
-    parsed = date.fromisoformat(value)
-    require(parsed.isoformat() == value, "Gebruik een datum als jjjj-mm-dd.")
+    require(isinstance(value, str), "Gebruik een datum als jjjj-mm-dd.")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        parsed = None
+    require(parsed and parsed.isoformat() == value, "Gebruik een datum als jjjj-mm-dd.")
     return parsed
 
 
 def wall(value):
-    stamp = datetime.fromisoformat(value)
+    require(isinstance(value, str), "Gebruik lokale tijden met hele minuten.")
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        stamp = None
     require(
-        stamp.tzinfo is None and not (stamp.second or stamp.microsecond),
+        stamp is not None
+        and stamp.tzinfo is None
+        and not (stamp.second or stamp.microsecond),
         "Gebruik lokale tijden met hele minuten.",
     )
     return stamp
@@ -68,7 +96,7 @@ def label(value):
 
 
 def spec(data, p, zone):
-    rooms = p["rooms"]
+    rooms = field(p, "rooms")
     require(isinstance(rooms, dict) and rooms, "Selecteer minimaal één ruimte.")
     for room, goal in rooms.items():
         require(
@@ -76,20 +104,27 @@ def spec(data, p, zone):
             "Deze ruimte is buiten gebruik.",
         )
         temperature(goal)
-    start, end = wall(p["start"]), wall(p["end"])
+    start, end = wall(field(p, "start")), wall(field(p, "end"))
     require(
         instant(end, zone) > instant(start, zone),
         "De eindtijd moet na de starttijd liggen.",
     )
-    require(p["kind"] in ("opkomst", "verhuur"), "Onbekend boekingstype.")
-    require(type(p["shared"]) is bool, "Kies exclusief of gedeeld gebruik.")
+    require(field(p, "kind") in ("opkomst", "verhuur"), "Onbekend boekingstype.")
+    require(type(field(p, "shared")) is bool, "Kies exclusief of gedeeld gebruik.")
     return dict(
-        title=label(p["title"]),
+        title=label(field(p, "title")),
         kind=p["kind"],
         start=start.isoformat(timespec="minutes"),
         end=end.isoformat(timespec="minutes"),
         rooms=dict(rooms),
         shared=p["shared"],
+    )
+
+
+def weekly_fits(b):
+    require(
+        wall(b["end"]) - wall(b["start"]) < WEEK,
+        "Een wekelijkse activiteit moet korter dan een week duren.",
     )
 
 
@@ -117,7 +152,8 @@ def event(s, key, zone):
         return None
     ends = {r: change.get("ends", {}).get(r, end) for r in b["rooms"]}
     return dict(
-        **{k: b[k] for k in ("title", "kind", "shared", "rooms")},
+        **{k: b[k] for k in ("title", "kind", "shared")},
+        rooms=dict(b["rooms"]),
         id=s["id"],
         key=key.isoformat(),
         start=start,
@@ -126,7 +162,6 @@ def event(s, key, zone):
         weekly=s["weekly"],
         until=s["until"],
         owner=s["owner"],
-        requests=change.get("requests", []),
     )
 
 
@@ -178,21 +213,32 @@ def windows(data, zone, extra=()):
         )
 
 
-def conflicts(data, zone, edited=None, key=None, shared_rooms=None):
-    for lo, hi in windows(data, zone):
+def future_windows(data, zone, now):
+    """Windows that still matter: today's fortnight plus every later boundary.
+
+    Past occurrences cannot change any more, so history does not slow down a check.
+    """
+    today = datetime.fromtimestamp(now, zone).date()
+    return ((lo, hi) for lo, hi in windows(data, zone, [today]) if hi > now)
+
+
+def conflicts(data, zone, now, edited=None, key=None, shared_rooms=None):
+    for lo, hi in future_windows(data, zone, now):
         occupied = {}
         for e in events(data, lo, hi, zone):
-            for r, goal in e["rooms"].items():
+            for r in e["rooms"]:
                 if e["ends"][r] <= e["start"]:
                     continue
                 active = [x for x in occupied.get(r, []) if x["ends"][r] > e["start"]]
                 for x in active:
-                    if not (x["shared"] and e["shared"] and x["rooms"][r] == goal):
+                    if not (x["shared"] and e["shared"]):
                         moment = datetime.fromtimestamp(e["start"], zone).strftime(
                             "%d-%m-%Y %H:%M"
                         )
                         raise Invalid(
-                            f"{data['rooms'][r]['name']} is al geboekt op {moment}. Delen vereist twee gedeelde boekingen met dezelfde temperatuur."
+                            f"{data['rooms'][r]['name']} is op {moment} dubbel geboekt: "
+                            f"‘{x['title']}’ en ‘{e['title']}’. Sta bij beide boekingen "
+                            "delen toe of kies een andere tijd."
                         )
                     if shared_rooms is not None and any(
                         row["id"] == edited and (key is None or row["key"] == key)
@@ -203,27 +249,22 @@ def conflicts(data, zone, edited=None, key=None, shared_rooms=None):
 
 
 def upcoming(data, r, now, zone):
-    today = datetime.fromtimestamp(now, zone).date()
-    for lo, hi in windows(data, zone, [today]):
-        if hi > now and any(
-            e["ends"].get(r, 0) > now for e in events(data, max(now, lo), hi, zone)
-        ):
+    for lo, hi in future_windows(data, zone, now):
+        if any(e["ends"].get(r, 0) > now for e in events(data, max(now, lo), hi, zone)):
             return True
     return False
 
 
-def change(data, action, p, user, admin, now, zone, panel=False, shared_rooms=None):
-    """Return a complete candidate state. Caller serializes validation, save and publish."""
+def change(data, action, p, user, now, zone, panel=False, shared_rooms=None):
+    """Return a complete candidate state. Caller serializes validation, save and publish.
+
+    Every Home Assistant user manages the planner. A wall display (``panel``) may only
+    extend the active booking of its own room.
+    """
+    require(isinstance(p, dict), "Ongeldige gegevens.")
+    require(not panel or action == "extend", "Het wanddisplay kan alleen verlengen.")
     d = deepcopy(data)
-    role = "coord" if admin else d["roles"].get(user, "viewer")
-    if action == "role":
-        require(
-            admin and p["role"] in ("lead", "tenant", "viewer"),
-            "Alleen beheer kan toegang instellen.",
-        )
-        d["roles"][label(p["user"])] = p["role"]
-    elif action in ("room", "archive"):
-        require(admin, "Alleen beheer kan ruimtes wijzigen.")
+    if action in ("room", "archive"):
         r = p.get("id")
         require(not r or r in d["rooms"], "Ruimte bestaat niet.")
         if action == "archive":
@@ -233,7 +274,7 @@ def change(data, action, p, user, admin, now, zone, panel=False, shared_rooms=No
             )
             d["rooms"][r]["archived"] = True
         else:
-            name = label(p["name"])
+            name = label(field(p, "name"))
             require(
                 not any(
                     k != r
@@ -243,9 +284,11 @@ def change(data, action, p, user, admin, now, zone, panel=False, shared_rooms=No
                 ),
                 "Deze ruimtenaam bestaat al.",
             )
-            climate = p.get("climate", "")
+            climate = p.get("climate") or ""
             require(
-                not climate or re.fullmatch(r"climate\.[a-z0-9_]+", climate),
+                not climate
+                or isinstance(climate, str)
+                and re.fullmatch(r"climate\.[a-z0-9_]+", climate),
                 "Kies een climate-entiteit.",
             )
             require(
@@ -263,21 +306,19 @@ def change(data, action, p, user, admin, now, zone, panel=False, shared_rooms=No
             )
             d["rooms"][r or uid()] = dict(
                 name=name,
-                idle=temperature(p["idle"]),
+                idle=temperature(field(p, "idle")),
                 archived=False,
                 climate=climate,
                 preheat=preheat,
             )
     elif action == "create":
         b = spec(d, p, zone)
-        require(
-            admin or role == ("tenant" if b["kind"] == "verhuur" else "lead"),
-            "Geen toegang voor dit boekingstype.",
-        )
         require(instant(wall(b["end"]), zone) > now, "Deze activiteit is afgelopen.")
         sid = uid()
         weekly = p.get("weekly", False)
         require(type(weekly) is bool, "Kies een geldige herhaling.")
+        if weekly:
+            weekly_fits(b)
         anchor = b["start"][:10]
         until = p.get("until") if weekly else None
         require(
@@ -289,82 +330,61 @@ def change(data, action, p, user, admin, now, zone, panel=False, shared_rooms=No
             owner=user,
             weekly=weekly,
             anchor=anchor,
-            until=until,
+            until=until or None,
             spec=b,
             exceptions={},
         )
-        conflicts(d, zone, sid, shared_rooms=shared_rooms)
-    else:
-        s = d["series"].get(p["id"])
+        conflicts(d, zone, now, sid, shared_rooms=shared_rooms)
+    elif action in ("extend", "release", "edit", "cancel"):
+        s = d["series"].get(field(p, "id"))
         require(s is not None, "Onbekende boeking.")
-        key = day(p["key"])
+        if p.get("rev") and p["rev"] != revision(data["series"][s["id"]]):
+            raise Stale(
+                "Deze boeking is intussen gewijzigd, bijvoorbeeld via het wanddisplay."
+            )
+        key = day(field(p, "key"))
         e = event(s, key, zone)
         require(e is not None, "Deze opkomst bestaat niet meer.")
-        require(
-            admin
-            or (panel and action == "extend")
-            or (user == s["owner"] and role in ("lead", "tenant")),
-            "Geen toegang tot deze boeking.",
-        )
         require(max(e["ends"].values()) > now, "Deze boeking is afgelopen.")
         change_one = s["exceptions"].setdefault(p["key"], {})
-        if action in ("extend", "request", "deny", "release"):
-            r = p["room"]
+        change_one.pop("requests", None)  # Extension requests from before 0.4.
+        if action in ("extend", "release"):
+            r = field(p, "room")
             require(r in e["rooms"], "Ruimte hoort niet bij de boeking.")
             end = e["ends"][r]
             require(e["start"] <= now < end, "Er is nu geen actieve boeking.")
-            pending = change_one.setdefault("requests", [])
-            if action == "request":
-                require(role == "tenant", "Alleen een huurder vraagt verlenging aan.")
-                if r not in pending:
-                    pending.append(r)
-            elif action == "deny":
-                require(admin, "Alleen beheer kan een aanvraag afwijzen.")
-                if r in pending:
-                    pending.remove(r)
-            else:
-                require(
-                    admin or panel or role == "lead",
-                    "Vraag de beheerder om verlenging.",
-                )
-                require(
-                    p.get("expected_end") == end,
-                    "De eindtijd is al gewijzigd. Vernieuw het programma.",
-                )
-                new_end = end + 1800 if action == "extend" else int(now)
-                require(
-                    action == "release" or new_end - e["start"] <= 43200,
-                    "Maximaal 12 uur vanaf de start.",
-                )
-                change_one.setdefault("ends", {})[r] = new_end
-                if r in pending:
-                    pending.remove(r)
-                conflicts(d, zone)
-        elif action in ("edit", "cancel"):
+            if p.get("expected_end") != end:
+                raise Stale("De eindtijd is al gewijzigd. Vernieuw het programma.")
+            new_end = end + 1800 if action == "extend" else int(now)
             require(
-                admin or role == "lead",
-                "Alleen leiding of beheer kan de planning wijzigen.",
+                action == "release" or new_end - e["end"] <= MAX_EXTENSION,
+                "Je kunt maximaal 12 uur verlengen.",
             )
+            change_one.setdefault("ends", {})[r] = new_end
+            conflicts(d, zone, now)
+        else:
             require(
                 e["start"] >= now, "Een lopende boeking kun je verlengen of vrijgeven."
             )
-            future = p.get("scope") == "future" and s["weekly"]
-            require(
-                p.get("scope", "one") in ("one", "future"), "Onbekende wijzigingskeuze."
-            )
+            scope = p.get("scope", "one")
+            require(scope in ("one", "future"), "Onbekende wijzigingskeuze.")
+            future = scope == "future" and s["weekly"]
             if action == "edit":
                 b = spec(d, p, zone)
                 require(
                     instant(wall(b["start"]), zone) >= now,
                     "Kies een toekomstige begintijd.",
                 )
-                require(
-                    admin or b["kind"] == "opkomst",
-                    "Geen toegang voor dit boekingstype.",
-                )
+                if future:
+                    weekly_fits(b)
             if future:
                 rest = {k: v for k, v in s["exceptions"].items() if day(k) > key}
                 if action == "edit":
+                    until = p.get("until", s["until"]) or None
+                    require(
+                        not until or day(until) >= key,
+                        "De laatste opkomst ligt vóór deze datum.",
+                    )
                     sid = uid()
                     # Keep keys on the original weekly cadence, even if the weekday moves.
                     d["series"][sid] = dict(
@@ -372,7 +392,7 @@ def change(data, action, p, user, admin, now, zone, panel=False, shared_rooms=No
                         owner=s["owner"],
                         weekly=True,
                         anchor=key.isoformat(),
-                        until=s["until"],
+                        until=until,
                         spec=b,
                         exceptions=rest,
                     )
@@ -386,11 +406,12 @@ def change(data, action, p, user, admin, now, zone, panel=False, shared_rooms=No
                 conflicts(
                     d,
                     zone,
+                    now,
                     sid if future else s["id"],
                     None if future else p["key"],
                     shared_rooms,
                 )
-        else:
-            raise Invalid("Onbekende actie.")
+    else:
+        raise Invalid("Onbekende actie.")
     d["version"] += 1
     return d
