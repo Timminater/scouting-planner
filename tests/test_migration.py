@@ -240,13 +240,29 @@ class MigrationTests(unittest.TestCase):
         )
         self.assertEqual(spec["extra_minutes"], {room: 45})
 
-    def test_conflict_is_atomic(self):
+    def test_distinct_sources_can_share_a_room_on_import(self):
         plan = self.reviewed()
         row = plan["regels"]["switch.schedule_welpen"]["boekingen"]
         row.append(dict(row[0], source=row[0]["source"] + "/overlap", title="Botsing"))
         script.save(self.path, plan)
+        self.migration.import_plan()
+        self.assertIn(
+            "Botsing", [s["spec"]["title"] for s in self.ha.data["series"].values()]
+        )
+
+    def test_invalid_temperature_still_rejects_complete_import(self):
+        plan = self.reviewed()
+        row = plan["regels"]["switch.schedule_welpen"]["boekingen"]
+        row.append(
+            dict(
+                row[0],
+                source=row[0]["source"] + "/invalid",
+                rooms={next(iter(row[0]["rooms"])): 42},
+            )
+        )
+        script.save(self.path, plan)
         before = domain.fingerprint(self.ha.data)
-        with self.assertRaisesRegex(planner.Invalid, "dubbel geboekt"):
+        with self.assertRaisesRegex(planner.Invalid, "temperatuur"):
             self.migration.import_plan()
         self.assertEqual(domain.fingerprint(self.ha.data), before)
 

@@ -86,7 +86,6 @@ class RuntimeControlTests(unittest.IsolatedAsyncioTestCase):
                 start=start,
                 end=end,
                 rooms={self.room: goal},
-                shared=True,
                 weekly=False,
             ),
             "tim",
@@ -350,6 +349,99 @@ class RuntimeControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["target"], 20)
         await self.tick("2027-01-08T21:30")
         self.assertEqual(self.calls, [14, 18, 20, 14])
+
+    async def test_preview_and_save_report_only_the_shared_room(self):
+        rt = self.runtime
+        await rt.mutate("room", {"name": "Keuken", "idle": 13}, "tim")
+        kitchen = list(rt.data["rooms"])[-1]
+        await self.book("Welpen", "2027-01-08T18:00", "2027-01-08T20:00", 18)
+        original = next(iter(rt.data["series"].values()))
+        original["spec"]["shared"] = False  # 0.4.1 card default
+        payload = {
+            "title": "Familie",
+            "kind": "verhuur",
+            "rooms": {kitchen: 17, self.room: 19},
+            "start": "2027-01-08T19:00",
+            "end": "2027-01-08T22:00",
+        }
+        before = json.dumps(rt.data)
+        preview = await rt.mutate("create", payload, "tim", preview=True)
+        self.assertEqual(preview, {"shared_rooms": ["Zaal"]})
+        self.assertEqual(json.dumps(rt.data), before)
+        result = await rt.mutate("create", payload, "tim")
+        self.assertEqual(result["shared_rooms"], preview["shared_rooms"])
+        hall = json.loads(rt.status[self.room]["upcoming_json"])
+        self.assertEqual(
+            [(i["title"], i["shared"]) for i in hall],
+            [("Welpen", True), ("Verhuur", True)],
+        )
+        self.assertFalse(json.loads(rt.status[kitchen]["upcoming_json"])[0]["shared"])
+        self.assertEqual(self.calls, [14])
+
+    async def test_panel_extension_across_next_start_and_three_way_handover(self):
+        rt = self.runtime
+        await self.book("A", "2027-01-08T18:00", "2027-01-08T19:00", 17)
+        await self.book("B", "2027-01-08T19:00", "2027-01-08T20:00", 19)
+        await self.book("C", "2027-01-08T19:15", "2027-01-08T21:00", 22)
+        row = (await self.tick("2027-01-08T18:45"))["active"][0]
+        self.thermostat.attributes["temperature"] = 20
+        payload = {
+            "id": row["id"],
+            "key": row["key"],
+            "room": self.room,
+            "expected_end": row["end"],
+        }
+        result = await rt.mutate("extend", payload, None, panel=True)
+        self.assertEqual(result["shared_rooms"], ["Zaal"])
+        with self.assertRaisesRegex(ValueError, "al gewijzigd"):
+            await rt.mutate("extend", payload, None, panel=True)
+        for moment in ("19:00", "19:15", "19:29"):
+            status = await self.tick("2027-01-08T" + moment)
+            self.assertEqual(status["target"], 20)
+            self.assertEqual(self.calls, [14, 17])
+        self.assertEqual(len(status["active"]), 3)
+        for moment, expected in [("19:30", 19), ("20:00", 22), ("21:00", 14)]:
+            status = await self.tick("2027-01-08T" + moment)
+            self.assertEqual(status["target"], expected)
+        self.assertEqual(self.calls, [14, 17, 19, 22, 14])
+
+    async def test_cold_start_and_manual_override_during_nested_booking(self):
+        await self.book("A", "2027-01-08T17:00", "2027-01-08T23:00", 16)
+        await self.book("B", "2027-01-08T18:00", "2027-01-08T19:00", 22)
+        status = await self.tick("2027-01-08T18:30")
+        self.assertEqual(status["target"], 16)
+        self.thermostat.attributes["temperature"] = 19
+        self.runtime.control_state = json.loads(json.dumps(self.runtime.control_state))
+        await self.tick("2027-01-08T19:00")
+        self.assertEqual(self.thermostat.attributes["temperature"], 19)
+        self.assertEqual(self.calls, [14, 16])
+
+    async def test_wall_marks_actual_overlap_in_a_sparse_schedule(self):
+        await self.book("A", "2028-08-08T17:00", "2028-08-08T20:00", 16)
+        await self.book("B", "2028-08-08T19:00", "2028-08-08T21:00", 18)
+        await self.book("C", "2028-08-08T21:00", "2028-08-08T22:00", 18)
+        rows = json.loads(self.runtime.status[self.room]["upcoming_json"])
+        self.assertEqual([x["shared"] for x in rows], [True, True, False])
+
+    async def test_release_hands_over_to_highest_of_simultaneous_followers(self):
+        await self.book("A", "2027-01-08T17:00", "2027-01-08T21:00", 16)
+        await self.book("B", "2027-01-08T18:00", "2027-01-08T20:00", 19)
+        await self.book("C", "2027-01-08T18:00", "2027-01-08T19:00", 21)
+        row = (await self.tick("2027-01-08T18:05"))["active"][0]
+        self.assertEqual(row["title"], "A")
+        await self.runtime.mutate(
+            "release",
+            {
+                "id": row["id"],
+                "key": row["key"],
+                "room": self.room,
+                "expected_end": row["end"],
+            },
+            "tim",
+        )
+        self.assertEqual(self.runtime.status[self.room]["active"][0]["title"], "C")
+        await self.tick("2027-01-08T19:00")
+        self.assertEqual(self.calls, [14, 16, 21, 19])
 
     async def test_view_lists_bookings_with_revision_owner_and_status(self):
         await self.book("Welpen", "2027-01-08T18:00", "2027-01-08T20:00", 18)

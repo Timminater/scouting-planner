@@ -31,13 +31,13 @@ const { chromium } = require("playwright-core");
               window.saved[0].title="Nieuwe titel";
               throw {code:"stale",message:"Intussen gewijzigd"};
             }
-            if (message.preview && message.payload.title === "Overlap") throw Error("Welpenzaal is dubbel geboekt.");
+            if (message.preview && message.payload.title === "Ongeldig") throw Error("De eindtijd moet na de starttijd liggen.");
             if (!message.preview && message.action === "create") {
               const end = Date.parse("2027-01-04T20:00Z")/1000;
               const planned = { welpenzaal:end, keuken:end+3600 };
               window.saved = [{...message.payload, end, start:end-7200, key:"2027-01-04", id:"test", rev:"one", planned_ends:planned, ends:planned,month_start:"2027-01-04"}];
             }
-            return {};
+            return { shared_rooms: message.payload.title === "Overlap" ? ["Keuken", "Welpenzaal"] : [] };
           },
         };
       });
@@ -121,12 +121,18 @@ const { chromium } = require("playwright-core");
       await kitchen.check();
       assert.equal(await minutes.inputValue(), "60");
       assert.ok(await form.evaluate(f=> f.scrollWidth <= f.clientWidth && f.querySelector(".dlg-body").scrollWidth <= f.querySelector(".dlg-body").clientWidth));
-      await title.fill("Overlap");
-      await form.getByText("Welpenzaal is dubbel geboekt.").waitFor();
+      await title.fill("Ongeldig");
+      await form.getByText("De eindtijd moet na de starttijd liggen.").waitFor();
       await title.fill("Welpen");
       await form.getByText("Past in de planning.").waitFor();
+      await title.fill("Overlap");
+      await form.getByText(/Overlap in Keuken, Welpenzaal.*Je kunt opslaan/).waitFor();
+      assert.equal(await form.locator(".check.warn").count(), 0);
+      assert.equal(await form.getByRole("button", { name: "Opslaan" }).isEnabled(), true);
+      assert.ok(await form.evaluate(f => f.scrollWidth <= f.clientWidth));
       await form.getByRole("button", { name: "Opslaan" }).click();
       await form.waitFor({ state: "hidden" });
+      await page.getByText("Boeking opgeslagen. Overlap in Keuken, Welpenzaal.").waitFor();
       const mutation = await page.evaluate(() => window.messages.find(message => !message.preview));
       assert.equal(mutation.payload.repeat, "monthly");
       assert.equal(mutation.payload.month_rule, "weekday");
@@ -151,6 +157,7 @@ const { chromium } = require("playwright-core");
       assert.equal(await minutes.inputValue(),"60");
       assert.equal(await endText.innerText(),"tot 22:00");
       await minutes.fill("0");
+      await form.getByText(/Overlap in Keuken, Welpenzaal/).waitFor();
       await form.getByRole("button", { name:"Opslaan" }).click();
       await form.waitFor({state:"hidden"});
       const edit = await page.evaluate(()=>window.messages.find(m=>!m.preview && m.action==="edit"));
@@ -191,6 +198,32 @@ const { chromium } = require("playwright-core");
       },version:1}));
       assert.match(await page.locator(".footnote.warn").innerText(),/Geen bevestiging.*14/);
       assert.match(await page.locator(".footnote.muted").innerText(),/Simulatie/);
+      // Three simultaneous groups must remain independently visible and selectable.
+      await page.evaluate(async () => {
+        const card = document.querySelector("scouting-ruimteplanner");
+        const event = window.saved[0];
+        window.saved = ["Bevers", "Welpen", "R/S"].map((title, index) => ({
+          ...event, title, id: "group" + index, kind: index === 1 ? "verhuur" : "opkomst",
+          rooms: { keuken: 17 + index }, start: event.start + 900 * index,
+        }));
+        card.focusDay = "2027-01-04";
+        card.followToday = false;
+        await card.refresh();
+      });
+      for (const view of ["week", "day"]) {
+        await page.locator(`[data-action=view][data-view=${view}]`).click();
+        await chip.nth(2).waitFor();
+        const rects = await chip.evaluateAll(items => items.map(e => e.getBoundingClientRect().toJSON()));
+        assert.equal(rects.length, 3);
+        for (const [i, rect] of rects.entries()) {
+          assert.ok(rect.height > 0 && rect.width > 0);
+          for (const other of rects.slice(i + 1)) {
+            assert.ok(rect.bottom <= other.top || other.bottom <= rect.top);
+          }
+        }
+      }
+      await chip.nth(2).click();
+      assert.match(await page.locator("dialog").innerText(), /R\/S/);
       assert.deepEqual(errors, []);
       console.log("Per-room end, midnight, deselect, detail, edit and clear passed.");
       console.log("Chromium " + viewport.width + "px: recurrence, placeholder, removed usage field, overlap feedback and save payload passed.");

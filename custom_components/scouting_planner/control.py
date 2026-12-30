@@ -6,39 +6,31 @@ someone set on the wall display stays in place.
 
 Segments per room:
 - ``["idle"]``: no booking, the base temperature applies.
-- ``["book", ref]``: one booking, including its preheat time before the start.
-- ``["overlap", ref, ...]``: two or more bookings at once. When a booking that is still
-  active already controlled the room, the current setpoint stays untouched. After the
-  overlap the room switches to the setpoint of the booking that continues.
+- ``["book", ref]``: the leading booking, including preheat. Joining or leaving
+  followers do not affect manual changes. Only a change of leader or goal does.
 """
 
 
 def step(previous, active, preheat, idle):
     """Return ``(state, value)``. ``value`` is the setpoint to write, or None.
 
-    ``active`` lists ``{"ref", "goal"}`` for the bookings running now, ``preheat`` is the
+    ``active`` lists ``{"ref", "goal", "start"}`` for the bookings running now, ``preheat`` is the
     upcoming booking inside its preheat window (or None), ``idle`` the base temperature.
     """
-    if len(active) >= 2:
-        refs = sorted(a["ref"] for a in active)
-        seg = ["overlap", *refs]
-        if (
-            previous
-            and previous["seg"][0] != "idle"
-            and set(previous["seg"][1:]) & set(refs)
-        ):
-            return {"seg": seg, "goal": previous["goal"]}, None
-        goal = max(a["goal"] for a in active)
-        return {"seg": seg, "goal": goal}, goal
     if active:
-        seg, goal = ["book", active[0]["ref"]], active[0]["goal"]
+        leader = min(active, key=lambda a: (a["start"], -a["goal"], a["ref"]))
+        seg, goal = ["book", leader["ref"]], leader["goal"]
     elif preheat:
         seg, goal = ["book", preheat["ref"]], preheat["goal"]
     else:
         seg, goal = ["idle"], idle
-    if previous and previous["seg"] == seg and previous["goal"] == goal:
-        return previous, None
-    return {"seg": seg, "goal": goal}, goal
+    state = {"seg": seg, "goal": goal}
+    if previous and previous["goal"] == goal:
+        old = previous["seg"]
+        # 0.4.1 persisted the entire group of overlapping bookings.
+        if old == seg or (old[0] == "overlap" and active and seg[1] in old[1:]):
+            return state, None
+    return state, goal
 
 
 def clamp(value, attributes):

@@ -149,7 +149,7 @@ class Runtime:
         # Let control/rollback run even while a long preview is being calculated.
         snapshot = self.data
         now = int(dt_util.utcnow().timestamp())
-        shared_rooms = set() if preview else None
+        shared_rooms = set()
         candidate = await self.hass.async_add_executor_job(
             change, snapshot, action, payload, user, now, self.zone, panel, shared_rooms
         )
@@ -157,7 +157,7 @@ class Runtime:
             if snapshot is not self.data:
                 # Replay on the latest state under the lock. Revision and end
                 # checks still reject two writers changing the same occurrence.
-                shared_rooms = set() if preview else None
+                shared_rooms = set()
                 now = int(dt_util.utcnow().timestamp())
                 candidate = await self.hass.async_add_executor_job(
                     change,
@@ -183,7 +183,7 @@ class Runtime:
             self.data = candidate
             writes = self._refresh(int(dt_util.utcnow().timestamp()))
         await self._apply(writes)
-        return {"version": self.data["version"]}
+        return {"version": self.data["version"], "shared_rooms": sorted(shared_rooms)}
 
     async def tick(self, stamp):
         async with self.lock:
@@ -354,6 +354,8 @@ class Runtime:
             for event in events(self.data, max(scanned_through, start), end, self.zone):
                 if event["start"] < scanned_through:
                     continue
+                # Keep the surrounding events to label overlaps in sparse rooms too.
+                rows.append(event)
                 for room_id in event["rooms"].keys() & pending.keys():
                     if len(pending[room_id]) < 4:
                         pending[room_id].append(event)
@@ -363,6 +365,7 @@ class Runtime:
             room = self.data["rooms"][r]
             slots = [e for e in rows if r in e["rooms"]]
             current = [e for e in slots if e["start"] <= now < e["ends"][r]]
+            current.sort(key=lambda e: (e["start"], -e["rooms"][r], e["id"], e["key"]))
             nxt = upcoming[0] if upcoming else None
             preheat = bool(nxt) and nxt["start"] - now <= room["preheat"] * 60
             entity = room["climate"]
@@ -381,7 +384,11 @@ class Runtime:
             state, value = step(
                 previous,
                 [
-                    {"ref": e["id"] + "/" + e["key"], "goal": e["rooms"][r]}
+                    {
+                        "ref": e["id"] + "/" + e["key"],
+                        "goal": e["rooms"][r],
+                        "start": e["start"],
+                    }
                     for e in current
                 ],
                 {"ref": first["id"] + "/" + first["key"], "goal": first["rooms"][r]}
@@ -424,7 +431,7 @@ class Runtime:
             ):
                 goal = actual
 
-            def slot(e):
+            def slot(e, r=r, attrs=attrs):
                 # Wall entities expose booking type, never a private rental title.
                 title = e["title"] if e["kind"] == "opkomst" else "Verhuur"
                 return dict(
@@ -466,7 +473,13 @@ class Runtime:
                     {
                         "start": event["start"],
                         "end": event["ends"][r],
-                        "shared": event["shared"],
+                        # The wall display labels only actual overlaps in this room.
+                        "shared": any(
+                            other is not event
+                            and other["start"] < event["ends"][r]
+                            and event["start"] < other["ends"][r]
+                            for other in slots
+                        ),
                         "time": (
                             datetime.fromtimestamp(event["start"], self.zone).strftime(
                                 "%d-%m %H:%M"

@@ -291,7 +291,8 @@ input:disabled{opacity:.45}
 @media(max-width:420px){.room-extra{padding-left:0}}
 .room-pick input[type=checkbox]{width:18px;height:18px;margin:0}
 .room-pick input[type=number]{padding:.35em .5em}
-.check{margin:0 auto 0 0;font-size:.88em;flex:1 1 220px;min-width:0}
+.check{margin:0 auto 0 0;font-size:.88em;flex:1 1 220px;min-width:0;overflow-wrap:anywhere}
+.check.info{flex-basis:100%;border-left:3px solid var(--sp-accent);padding-left:9px;max-height:20vh;overflow:auto}
 .check.ok{color:var(--sp-ok)}
 .check.ok::before{content:"✓ "}
 .check.warn{color:var(--sp-error)}
@@ -831,11 +832,11 @@ class ScoutingPlanner extends HTMLElement {
       case "extend": {
         const e = this.find(s);
         const room = el.dataset.room;
-        await this.busy(() =>
+        const result = await this.busy(() =>
           this.mutate("extend", { id: e.id, key: e.key, room, expected_end: e.ends[room] }),
         );
         const fresh = this.find(s);
-        if (fresh) this.alert(`${this.data.rooms[room].name} verlengd tot ${this.local(fresh.ends[room]).slice(11)}.`);
+        if (fresh) this.alert(`${this.data.rooms[room].name} verlengd tot ${this.local(fresh.ends[room]).slice(11)}.` + this.overlapNote(result));
         return;
       }
       case "release": {
@@ -1297,7 +1298,16 @@ ${repeat}
 
   scheduleCheck(form) {
     clearTimeout(this.checkTimer);
+    this.checkSeq++;
+    const out = form.querySelector(".check");
+    out.className = "check";
+    out.textContent = "";
     this.checkTimer = setTimeout(() => this.liveCheck(form), 450);
+  }
+
+  overlapNote(result) {
+    const names = result?.shared_rooms;
+    return names?.length ? ` Overlap in ${names.join(", ")}.` : "";
   }
 
   // Controleer overlap tijdens het invullen, zonder op te slaan.
@@ -1312,10 +1322,13 @@ ${repeat}
       return;
     }
     try {
-      await this.mutate(p.id ? "edit" : "create", { ...p, title: p.title || "Controle" }, true);
+      const result = await this.mutate(p.id ? "edit" : "create", { ...p, title: p.title || "Controle" }, true);
       if (seq !== this.checkSeq) return;
-      out.className = "check ok";
-      out.textContent = "Past in de planning.";
+      const note = this.overlapNote(result);
+      out.className = note ? "check info" : "check ok";
+      out.textContent = note
+        ? note.trim() + " Je kunt opslaan. De vroegst gestarte boeking heeft voorrang. Bij gelijke start geldt de hoogste temperatuur."
+        : "Past in de planning.";
     } catch (err) {
       if (seq !== this.checkSeq) return;
       out.className = "check warn";
@@ -1326,8 +1339,9 @@ ${repeat}
   async saveBooking(form) {
     const p = this.bookingPayload(form);
     if (!Object.keys(p.rooms).length) return this.alert("Selecteer minimaal één ruimte.", "error");
+    let result;
     try {
-      await this.busy(() => this.mutate(p.id ? "edit" : "create", p));
+      result = await this.busy(() => this.mutate(p.id ? "edit" : "create", p));
     } catch (err) {
       if (err?.code !== "stale") throw err;
       await this.refresh();
@@ -1353,7 +1367,7 @@ ${repeat}
       this.renderToolbar();
       await this.refresh();
     }
-    this.toast(p.id ? "Wijziging opgeslagen." : "Boeking opgeslagen.");
+    this.toast((p.id ? "Wijziging opgeslagen." : "Boeking opgeslagen.") + this.overlapNote(result));
   }
 
   roomsView() {

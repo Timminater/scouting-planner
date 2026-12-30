@@ -124,7 +124,8 @@ def spec(data, p, zone, previous=None):
         "De eindtijd moet na de starttijd liggen.",
     )
     require(field(p, "kind") in ("opkomst", "verhuur"), "Onbekend boekingstype.")
-    shared = p.get("shared", previous["shared"] if previous else False)
+    # Keep accepting old clients and migration files. This flag never reserves a room.
+    shared = p.get("shared", previous.get("shared", True) if previous else True)
     require(type(shared) is bool, "Ongeldige instelling voor gezamenlijk gebruik.")
     return dict(
         title=label(field(p, "title")),
@@ -289,21 +290,23 @@ def event(s, key, zone):
     ends = {r: overrides.get(r, planned) for r, planned in planned_ends.items()}
     repeat = "once" if change.get("detached") else repeat_of(s)
     until = None if change.get("detached") else last_start_date(s)
-    result = dict(
-        **{k: b[k] for k in ("title", "kind", "shared")},
-        rooms=dict(b["rooms"]),
-        id=s["id"],
-        key=key.isoformat(),
-        start=start,
-        end=end,
-        extra_minutes=dict(extra),
-        planned_ends=planned_ends,
-        ends=ends,
-        weekly=repeat == "weekly",
-        repeat=repeat,
-        until=until.isoformat() if until else None,
-        owner=s["owner"],
-    )
+    result = {
+        "title": b["title"],
+        "kind": b["kind"],
+        "shared": b.get("shared", True),
+        "rooms": dict(b["rooms"]),
+        "id": s["id"],
+        "key": key.isoformat(),
+        "start": start,
+        "end": end,
+        "extra_minutes": dict(extra),
+        "planned_ends": planned_ends,
+        "ends": ends,
+        "weekly": repeat == "weekly",
+        "repeat": repeat,
+        "until": until.isoformat() if until else None,
+        "owner": s["owner"],
+    }
     if repeat == "monthly":
         base = wall(s["spec"]["start"]).date()
         result.update(
@@ -371,17 +374,6 @@ def future_windows(data, zone, now):
         yield span
 
 
-def double_booked(data, zone, room, first, second):
-    moment = (
-        datetime(1970, 1, 1, tzinfo=UTC)
-        + timedelta(seconds=max(first["start"], second["start"]))
-    ).astimezone(zone)
-    raise Invalid(
-        f"{data['rooms'][room]['name']} is op {moment:%d-%m-%Y %H:%M} dubbel geboekt: "
-        f"‘{first['title']}’ en ‘{second['title']}’. Kies een andere tijd of ruimte."
-    )
-
-
 @lru_cache(maxsize=8)
 def clock_changes(zone, first_year):
     """Candidate end dates for elapsed extras, shared by all rooms and times."""
@@ -414,8 +406,8 @@ def longer_days(zone, first_year, weekday, clock, minutes):
     return dates
 
 
-def extra_conflicts(data, zone, now, edited):
-    """Check time changes outside the normal conflict windows."""
+def extra_overlaps(data, zone, now, edited, found):
+    """Include overlaps caused by elapsed extra time across clock changes."""
     selected = data["series"][edited]
     if repeat_of(selected) == "once":
         return
@@ -435,8 +427,7 @@ def extra_conflicts(data, zone, now, edited):
                 or latest_end(spec) - wall(spec["start"])
                 >= (PERIODS.get(repeat_of(s), 28) - 1) * DAY
             )
-            and not (other["spec"]["shared"] and spec["shared"])
-            and extra.keys() & other["spec"]["rooms"].keys()
+            and (extra.keys() & other["spec"]["rooms"].keys()) - found
         ]
         if not peers:
             continue
@@ -486,11 +477,11 @@ def extra_conflicts(data, zone, now, edited):
                                 continue
                             if (a["id"], a["key"]) == (b["id"], b["key"]):
                                 continue
-                            for r in extra.keys() & b["rooms"].keys():
+                            for r in (extra.keys() & b["rooms"].keys()) - found:
                                 if max(now, a["start"], b["start"]) < min(
                                     a["ends"][r], b["ends"][r]
                                 ):
-                                    double_booked(data, zone, r, a, b)
+                                    found.add(r)
 
 
 def monthly_shifts(a, a_start, b, b_start):
@@ -519,7 +510,7 @@ def monthly_shifts(a, a_start, b, b_start):
     return shifts & {-1, 0, 1}
 
 
-def monthly_conflicts(data, zone, now, edited):
+def monthly_overlaps(data, zone, now, edited, found):
     """Check recurring intersections beyond the windows around known boundaries.
 
     Gregorian dates and fortnightly weekdays repeat after 800 years. A finite
@@ -538,8 +529,8 @@ def monthly_conflicts(data, zone, now, edited):
             (selected, other) if repeat_of(selected) == "monthly" else (other, selected)
         )
         a, b = monthly["spec"], counterpart["spec"]
-        common = a["rooms"].keys() & b["rooms"].keys()
-        if not common or a["shared"] and b["shared"]:
+        common = (a["rooms"].keys() & b["rooms"].keys()) - found
+        if not common:
             continue
         a_start, b_start = wall(a["start"]), wall(b["start"])
         a_length = latest_end(a, common) - a_start
@@ -587,6 +578,8 @@ def monthly_conflicts(data, zone, now, edited):
         if until:
             upper = min(upper, until + b_span * DAY)
         for month_key in regular_keys(monthly, lower, upper):
+            if common <= found:
+                break
             if month_key.isoformat() in monthly["exceptions"]:
                 continue
             start_day = scheduled_start(monthly, month_key).date()
@@ -608,29 +601,57 @@ def monthly_conflicts(data, zone, now, edited):
                         if overlap_start < min(
                             first["ends"][room], second["ends"][room]
                         ):
-                            double_booked(data, zone, room, first, second)
+                            found.add(room)
 
 
-def conflicts(data, zone, now, edited=None, key=None, shared_rooms=None):
-    for lo, hi in future_windows(data, zone, now):
-        occupied = {}
-        for e in events(data, lo, hi, zone):
-            for r in e["rooms"]:
-                if e["ends"][r] <= e["start"]:
+def report_overlaps(data, zone, now, edited, shared_rooms, key=None, room=None):
+    """Report only intersections involving this edit. Never reject a booking."""
+    if shared_rooms is None:
+        return
+    series = data["series"][edited]
+    if key is not None or repeat_of(series) == "once":
+        # A panel extension or a single edit only affects this occurrence.
+        selected = event(series, day(key or series["anchor"]), zone)
+        if not selected:
+            return
+        start = max(now, selected["start"])
+        end = (
+            selected["ends"][room]
+            if room is not None
+            else max(selected["ends"].values())
+        )
+        for other in events(data, start, end, zone):
+            if other["id"] == edited and other["key"] == selected["key"]:
+                continue
+            for r in selected["rooms"].keys() & other["rooms"].keys():
+                if room is not None and r != room:
                     continue
-                active = [x for x in occupied.get(r, []) if x["ends"][r] > e["start"]]
-                for x in active:
-                    if not (x["shared"] and e["shared"]):
-                        double_booked(data, zone, r, x, e)
-                    if shared_rooms is not None and any(
-                        row["id"] == edited and (key is None or row["key"] == key)
-                        for row in (x, e)
-                    ):
-                        shared_rooms.add(data["rooms"][r]["name"])
-                occupied[r] = [*active, e]
-    if edited and key is None:
-        monthly_conflicts(data, zone, now, edited)
-        extra_conflicts(data, zone, now, edited)
+                if max(start, other["start"]) < min(
+                    selected["ends"][r], other["ends"][r]
+                ):
+                    shared_rooms.add(data["rooms"][r]["name"])
+        return
+    found = set()
+    for lo, hi in future_windows(data, zone, now):
+        # Track the furthest end of any earlier event and of this edit separately.
+        # A long event can overlap several otherwise disjoint bookings.
+        occupied, changed = {}, {}
+        for e in events(data, max(now, lo), hi, zone):
+            for r in e["rooms"]:
+                if r in found:
+                    continue
+                start = max(now, e["start"])
+                end = e["ends"][r]
+                if end <= start:
+                    continue
+                if (occupied if e["id"] == edited else changed).get(r, start) > start:
+                    found.add(r)
+                occupied[r] = max(occupied.get(r, end), end)
+                if e["id"] == edited:
+                    changed[r] = max(changed.get(r, end), end)
+    monthly_overlaps(data, zone, now, edited, found)
+    extra_overlaps(data, zone, now, edited, found)
+    shared_rooms.update(data["rooms"][r]["name"] for r in found)
 
 
 def upcoming(data, r, now, zone):
@@ -731,7 +752,7 @@ def change(data, action, p, user, now, zone, panel=False, shared_rooms=None):
         if repeat == "monthly":
             rule = month_rule(p, day(anchor))
             d["series"][sid].update(month_rule=rule, anchor_rule=rule)
-        conflicts(d, zone, now, sid, shared_rooms=shared_rooms)
+        report_overlaps(d, zone, now, sid, shared_rooms)
     elif action in ("extend", "release", "edit", "cancel"):
         s = d["series"].get(field(p, "id"))
         require(s is not None, "Onbekende boeking.")
@@ -758,7 +779,8 @@ def change(data, action, p, user, now, zone, panel=False, shared_rooms=None):
                 "Je kunt maximaal 12 uur verlengen.",
             )
             change_one.setdefault("ends", {})[r] = new_end
-            conflicts(d, zone, now)
+            if action == "extend":
+                report_overlaps(d, zone, now, s["id"], shared_rooms, p["key"], r)
         else:
             require(
                 e["start"] > now, "Een lopende boeking kun je verlengen of vrijgeven."
@@ -861,13 +883,13 @@ def change(data, action, p, user, now, zone, panel=False, shared_rooms=None):
                     else None
                 )
             if action == "edit":
-                conflicts(
+                report_overlaps(
                     d,
                     zone,
                     now,
                     sid if future else s["id"],
-                    None if future else p["key"],
                     shared_rooms,
+                    None if future else p["key"],
                 )
     else:
         raise Invalid("Onbekende actie.")
