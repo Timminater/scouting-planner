@@ -6,7 +6,17 @@ from hashlib import sha256
 import json
 from uuid import UUID, uuid5
 
-from .planner import DAY, change, day, events, instant, require, wall
+from .planner import (
+    DAY,
+    change,
+    day,
+    events,
+    instant,
+    last_start_date,
+    repeat_of,
+    require,
+    scheduled_start,
+)
 
 NAMESPACE = UUID("dc8a7a62-deac-4ead-931d-f5ff38d52e12")
 
@@ -48,9 +58,7 @@ def stage_import(data, migration_id, rooms, bookings, user, now, zone):
         else:
             room_id = None
         old_ids = candidate["rooms"].keys()
-        candidate = change(
-            candidate, "room", {**room, "id": room_id}, user, now, zone
-        )
+        candidate = change(candidate, "room", {**room, "id": room_id}, user, now, zone)
         if room_id is None:
             room_id = next(iter(candidate["rooms"].keys() - old_ids))
         resolved[climate] = room_id
@@ -66,6 +74,13 @@ def stage_import(data, migration_id, rooms, bookings, user, now, zone):
         goal = {resolved[climate]: value for climate, value in booking["rooms"].items()}
         owner = booking.get("owner") or user
         spec = {**booking, "rooms": goal}
+        if "extra_minutes" in booking:
+            extra = booking["extra_minutes"]
+            require(
+                isinstance(extra, dict) and extra.keys() <= booking["rooms"].keys(),
+                "Extra tijd kan alleen voor een gekozen thermostaat.",
+            )
+            spec["extra_minutes"] = {resolved[c]: m for c, m in extra.items()}
         booking_digest = fingerprint([spec, owner])
         source_index = candidate.get("scheduler_sources", {})
         if identity in source_index:
@@ -89,6 +104,9 @@ def stage_import(data, migration_id, rooms, bookings, user, now, zone):
         baseline[key] = identity
 
     record = {"digest": digest, "rooms": resolved, "series": baseline}
+    record["switches"] = sorted(
+        {key.split("/", 1)[0] for key in baseline if key.startswith("switch.")}
+    )
     candidate.setdefault("scheduler_imports", {})[migration_id] = record
     candidate["version"] = data["version"] + 1
     return candidate, record
@@ -119,11 +137,10 @@ def planning_delta(data, baseline, now, zone):
     series, cancelled = [], []
     for sid in sorted(changed):
         item = data["series"][sid]
-        start = wall(item["spec"]["start"])
         for key, exception in item["exceptions"].items():
             if exception is not None:
                 continue
-            scheduled = start + (day(key) - day(item["anchor"]))
+            scheduled = scheduled_start(item, day(key))
             try:
                 stamp = instant(scheduled, zone)
             except ValueError:
@@ -135,13 +152,14 @@ def planning_delta(data, baseline, now, zone):
                         "begin": datetime.fromtimestamp(stamp, zone).isoformat(),
                     }
                 )
-        if not item["weekly"]:
+        if repeat_of(item) == "once":
             continue
+        until = last_start_date(item)
         series.append(
             {
                 "naam": item["spec"]["title"],
                 "vanaf": item["spec"]["start"],
-                "tot": item["until"],
+                "tot": until.isoformat() if until else None,
             }
         )
     return {

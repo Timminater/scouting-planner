@@ -599,17 +599,28 @@ class Migration:
             )
 
         latest = current
+        # A completed cutover is read-only. A manual setpoint is normal here.
+        # Even a failed validation must never enter the recovery path below.
+        if journal["fase"] == "actief":
+            live = self.check_scheduler(plan, journal["pogingen"])
+            require(
+                current["control"] and not any(live[entity] for entity in selected),
+                "Besturing wijkt af. Gebruik status of kies expliciet rollback.",
+            )
+            observed = self.thermostat_snapshot(rooms, current)
+            return {
+                "fase": "actief",
+                "thermostaten": observed,
+                "handmatige_controle": [
+                    entity
+                    for entity, item in observed.items()
+                    if item["fout"]
+                    or item["mode"] != item["verwachte_mode"]
+                    or item["doel"] != item["plannerdoel"]
+                ],
+            }
         try:
             live = self.check_scheduler(plan, journal["pogingen"])
-            if journal["fase"] == "actief":
-                require(
-                    not any(live[entity] for entity in selected) and verify_goals(),
-                    "De geactiveerde stand wijkt af. Controleer de omschakeling.",
-                )
-                return {
-                    "fase": "actief",
-                    "thermostaten": self.thermostat_snapshot(rooms, latest),
-                }
             if not current["control"]:
                 self.thermostat_snapshot(rooms, current, check_mode=True)
                 for entity in sorted(selected):

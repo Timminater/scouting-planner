@@ -1,5 +1,10 @@
 {
   "options": {
+    "error": {
+      "use_migration": "Gebruik na de Scheduler-import het migratiescript voor gecontroleerd inschakelen.",
+      "scheduler_active": "Controleer eerst de actieve Scheduler-regels voor deze thermostaten.",
+      "check_thermostats": "Schakel in buiten een boeking. Controleer of alle thermostaten bereikbaar zijn en op verwarmen of automatisch staan."
+    },
     "step": {
       "init": {
         "title": "Scouting Ruimteplanner",

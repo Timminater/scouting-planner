@@ -59,6 +59,8 @@ async def async_setup_entry(hass, entry):
 
     async def settings_changed(hass, entry):
         await runtime.tick(dt_util.utcnow())
+        if not runtime.control:
+            await runtime.drain()
 
     entry.async_on_unload(entry.add_update_listener(settings_changed))
 
@@ -91,6 +93,9 @@ async def async_setup_entry(hass, entry):
 
 async def async_unload_entry(hass, entry):
     if await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        runtime = hass.data[DOMAIN]
+        runtime.stopped = True
+        await runtime.drain()
         hass.services.async_remove(DOMAIN, "extend")
         hass.data.pop(DOMAIN, None)
         return True
@@ -154,6 +159,11 @@ async def ws_change(hass, connection, msg):
     if runtime is None:
         return
     try:
+        if (
+            msg["action"] in ("edit", "cancel", "archive")
+            or (msg["action"] == "room" and msg["payload"].get("id"))
+        ) and not msg["payload"].get("rev"):
+            raise Stale("Deze weergave is verouderd. Vernieuw de pagina.")
         result = await runtime.mutate(
             msg["action"],
             msg["payload"],

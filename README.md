@@ -53,30 +53,33 @@ Verhoog voor elke release het veld `version` in `custom_components/scouting_plan
 ## Eerste gebruik
 
 1. Kies op de kaart **Ruimtes → Ruimte toevoegen**. Geef de ruimte een naam, een basistemperatuur en eventueel een thermostaat en voorverwarmtijd.
-2. Kies **Nieuwe boeking** of klik in een lege cel van het rooster. Een opkomst staat standaard op wekelijks, verhuur op eenmalig. Vink de ruimtes aan en kies per ruimte een temperatuur. Onderin de popup zie je direct of de boeking past.
+2. Kies **Nieuwe boeking** of klik in een lege cel van het rooster. Een opkomst staat standaard op wekelijks, verhuur op eenmalig. Vink de ruimtes aan en kies per ruimte een temperatuur. Gebruik **Extra tijd** als een ruimte langer nodig is. Je ziet meteen de eindtijd per ruimte en onderin het formulier of de boeking past.
 3. Klik op een boeking voor de details. Daar kun je één datum of de reeks vanaf die datum wijzigen of afzeggen, en een lopende boeking per ruimte met 30 minuten verlengen of vrijgeven.
 
-Via **Instellingen → Apparaten & diensten → Scouting Ruimteplanner → Configureren** kun je wisselen tussen simulatie en thermostaatbesturing. Dezelfde kalender blijft in gebruik.
+Via **Instellingen → Apparaten & diensten → Scouting Ruimteplanner → Configureren** kun je terug naar simulatie. Schakel na een Scheduler-import de besturing uitsluitend via het migratiescript in. Zonder zo’n import kan dit via Configureren, buiten een boeking en met bereikbare thermostaten in de juiste stand. Dezelfde kalender blijft in gebruik.
 
 ## Ruimtebeheer
 
 - Iedere ruimte heeft een eigen vaste ID, basistemperatuur, optionele thermostaat en voorverwarmtijd. Een thermostaat kan aan één ruimte gekoppeld zijn.
 - Een naamswijziging werkt door in de planner en het ruimteprogramma. Hetzelfde programma blijft aan dezelfde ID gekoppeld.
-- Een ruimte met lopende of toekomstige boekingen kan pas buiten gebruik zodra de boekingen verplaatst, afgezegd of beëindigd zijn. Bij een wekelijkse reeks kan dat met **Afzeggen → Reeks vanaf hier stoppen**.
+- Een ruimte met lopende of toekomstige boekingen kan pas buiten gebruik zodra de boekingen verplaatst, afgezegd of beëindigd zijn. Bij een reeks kan dat met **Afzeggen → Reeks vanaf hier stoppen**.
 - Een buiten gebruik gestelde ruimte verdwijnt uit nieuwe boekingen. De planner toont haar nog op dagen waarop ze geboekt was. **Herstellen** gebruikt dezelfde ID, zodat de historie één geheel blijft.
 - Iedere Home Assistant-gebruiker kan plannen en ruimtes beheren. De kaart toont per boeking wie haar heeft aangemaakt.
 
 ## Boekings- en verwarmingsregels
 
-- Een multi-ruimteboeking wordt in één keer gecontroleerd en opgeslagen. Twee activiteiten kunnen dezelfde ruimte tegelijk gebruiken als bij beide **Delen toegestaan** aan staat. De temperaturen mogen verschillen.
-- Een wekelijkse reeks heeft een optionele, inclusieve einddatum, die je bij **Wijzigen → deze en volgende weken** kunt aanpassen. Een uitzondering hoort bij de oorspronkelijke week, ook als de opkomst naar een andere dag verhuist. Bij een wijziging vanaf een datum blijven eerdere weken en afzonderlijke uitzonderingen in latere weken behouden. Een wekelijkse activiteit duurt korter dan een week.
-- Terugkerende activiteiten blijven op dezelfde lokale kloktijd bij zomer- en wintertijd. Een opkomst waarvan de start- of eindtijd in het ontbrekende voorjaarsuur valt wordt die week overgeslagen. Bij de dubbele tijd in het najaar geldt het eerste voorkomen.
+- Een boeking voor meerdere ruimtes wordt in één keer gecontroleerd en opgeslagen. Nieuwe boekingen via de kaart reserveren de gekozen ruimtes exclusief. Eerder gedeelde boekingen houden hun instelling.
+- Met **Extra tijd** plan je per ruimte 0 tot 720 minuten boven op de algemene eindtijd. Boek bijvoorbeeld de zaal en keuken van 19.00 tot 21.00 uur en vul bij de keuken 60 minuten in. De zaal is vanaf 21.00 uur weer beschikbaar, de keuken vanaf 22.00 uur. De extra tijd geldt ook voor herhalingen. De knop **+30 min** verlengt vanaf de geplande eindtijd van de betreffende ruimte.
+- Onder **Herhaling** kies je **Eenmalig**, **Wekelijks**, **Eens per 2 weken** of **Maandelijks**. Bij een reeks zie je de eerstvolgende drie datums na de begindatum. Vul je een laatste datum in, dan toont de kaart alleen herhalingen tot en met die dag.
+- Bij **Maandelijks** bepaalt de begindatum de opties. Kies bijvoorbeeld maandag 4 januari 2027 voor de 4e van elke maand of de eerste maandag. Valt de start op de laatste maandag, dan kun je ook steeds de laatste maandag kiezen. Bestaat een vaste datum in een kortere maand niet, dan geldt de laatste dag van die maand.
+- Via **Wijzigen** kun je één boeking aanpassen of de reeks vanaf de gekozen boeking wijzigen. Eerdere boekingen en afzonderlijke uitzonderingen op latere datums blijven behouden.
+- Terugkerende activiteiten blijven op dezelfde lokale kloktijd bij zomer- en wintertijd. Een activiteit waarvan de start- of eindtijd in het ontbrekende voorjaarsuur valt, wordt overgeslagen. Bij de dubbele tijd in het najaar geldt het eerste voorkomen.
 - **Doeltemperatuur.** Bij één actieve boeking geldt haar temperatuur, vóór de start al tijdens de voorverwarmtijd. Zonder boeking geldt de basistemperatuur.
 - **Overlap.** Komt er een tweede groep bij terwijl de ruimte al in gebruik is, dan blijft de thermostaat staan zoals hij staat, ook als iemand de temperatuur met de hand heeft verhoogd. Zodra de overlap voorbij is, gaat de ruimte naar de temperatuur van de boeking die doorloopt. Starten twee boekingen tegelijk, dan geldt de hoogste temperatuur.
-- **Handmatig bijstellen.** De planner schrijft alleen bij een overgang: start of einde van een boeking, begin van het voorverwarmen, einde van een overlap of een wijziging in de planning. Daartussen blijft een temperatuur die op het wanddisplay is ingesteld staan, ook na een herstart van HA. De waarde wordt afgerond op de stapgrootte en grenzen van de thermostaat. Mislukt het instellen, dan probeert de planner het elke minuut opnieuw en toont de kaart een waarschuwing bij de ruimte.
+- **Handmatig bijstellen.** De planner schrijft alleen bij een overgang: start of einde van een boeking, begin van het voorverwarmen, einde van een overlap of een wijziging in de planning. Daartussen blijft een temperatuur die op het wanddisplay is ingesteld staan, ook na een herstart van HA. De waarde wordt afgerond op de stapgrootte en grenzen van de thermostaat. De planner controleert de teruggelezen doeltemperatuur en probeert bij uitblijven van bevestiging maximaal drie keer per ongewijzigde opdracht. Hij blijft controleren op een late bevestiging. De kaart toont een waarschuwing bij een fout of begrensd doel. Bij uitgeschakelde verwarming of ventilatiestand blijft de handmatig gekozen stand behouden. Bij een nieuwe koppeling krijgt de nieuwe thermostaat het actuele programma. Controleer de oude thermostaat zelf, die houdt zijn laatste instelling.
 - De planner schrijft alleen naar een gekoppelde thermostaat wanneer aansturing bij de installatie is ingeschakeld. Schakel je van simulatie naar aansturing, dan zet de planner alle thermostaten één keer op het actuele programma.
 - Met **+30 min** verschuift uitsluitend de eindtijd van de gekozen activiteit in de gekozen ruimte, tot maximaal twaalf uur na de geplande eindtijd. Elke stap toetst overlap. **Vrijgeven** beëindigt het gebruik voor één ruimte. Een herhaalde aanvraag met dezelfde oude eindtijd kan geen tweede verlenging veroorzaken.
-- De server controleert de planning en overlap onder één slot. Is een boeking intussen gewijzigd, bijvoorbeeld verlengd via een wanddisplay, dan meldt de kaart dat en kun je na controle opnieuw opslaan zonder je invoer te verliezen.
+- De server berekent conflicten buiten de hoofdtaak van Home Assistant en controleert bij opslag de actuele planningsversie onder één slot. Bij gelijktijdige wijzigingen toont de kaart de actuele boeking. Je eigen invoer blijft zichtbaar totdat je de nieuwste versie laadt of het venster sluit. Ook afzeggen, ruimtebeheer en archiveren controleren de revisie.
 
 ## Koppeling met de wanddisplays
 
@@ -86,9 +89,11 @@ Voor iedere actieve ruimte verschijnt een sensor **Ruimteprogramma <naam>**. Zoe
 | --- | --- |
 | `target` en sensorstatus | Doel in °C en toestand basis, voorverwarmen of actief. Tijdens een overlap is dit de temperatuur die op de thermostaat staat. |
 | `today_text`, `next_text` | Tekst voor dagprogramma en eerstvolgende boeking |
-| `upcoming_json` | Maximaal vier volgende boekingen voor deze ruimte, inclusief datum en tijd. Beschikbaar vanaf 0.3.1. |
+| `upcoming_json` | Maximaal vier volgende boekingen voor deze ruimte, inclusief datum en tijd. Beschikbaar vanaf 0.3.1. Vanaf 0.4.1 ook met `start` en `end` in Unix-seconden en `shared` voor gedeeld gebruik. |
 | `active_json` | Actieve boekingen als JSON voor een ESPHome-tekstimport, met ID, oorspronkelijke datum, titel, begin, einde, geplande eindtijd (`planned_end`, vanaf 0.4.0) en doel |
 | `active`, `next`, `today` | Dezelfde programmaonderdelen als gestructureerde HA-attributen |
+| `panel_state` | Vanaf 0.4.1. Alleen bij `besturing` is verlengen via het display mogelijk. Andere waarden zijn `simulatie`, `wachten` en `fout`. |
+| `actual` | Teruggelezen ingestelde temperatuur. De gemeten kamertemperatuur is een andere waarde. |
 | `control_error` | Eventuele fout bij het bereiken of instellen van de thermostaat |
 
 Een display kan de tekstattributen via het ESPHome-platform `homeassistant` inlezen. Opkomsten tonen de groepsnaam. Verhuur verschijnt op de wand als ‘Verhuur’. Toon de knop bij een actieve selectie en stuur met één druk de volgende HA-actie.
@@ -112,7 +117,7 @@ De map `tests` bevat tests voor de kalender, de thermostaatsturing, de runtime e
 py -3.13 -m unittest discover -s tests -v
 ```
 
-De integratie en kaart zijn eerder functioneel getest op Home Assistant Core 2026.11.3.
+De kaarttest draait met `node tests/card.cjs` en een lokale `playwright-core` met Chromium. Eventueel wijst `CHROMIUM` naar het uitvoerbare bestand. De kaarttest gebruikt fictieve gegevens. Een eerdere versie is functioneel getest op Home Assistant Core 2026.11.3.
 
 ## Later overstappen van Scheduler
 

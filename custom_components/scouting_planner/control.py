@@ -22,7 +22,11 @@ def step(previous, active, preheat, idle):
     if len(active) >= 2:
         refs = sorted(a["ref"] for a in active)
         seg = ["overlap", *refs]
-        if previous and previous["seg"][0] != "idle" and set(previous["seg"][1:]) & set(refs):
+        if (
+            previous
+            and previous["seg"][0] != "idle"
+            and set(previous["seg"][1:]) & set(refs)
+        ):
             return {"seg": seg, "goal": previous["goal"]}, None
         goal = max(a["goal"] for a in active)
         return {"seg": seg, "goal": goal}, goal

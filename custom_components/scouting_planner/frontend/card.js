@@ -78,6 +78,69 @@ const degrees = (v) => String(v).replace(".", ",") + " °C";
 const message = (err) => err?.message || String(err);
 const WEEKDAYS = ["ma", "di", "wo", "do", "vr", "za", "zo"];
 const WEEKDAY_NAMES = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"];
+const REPEAT_LABELS = {
+  once: "Eenmalig",
+  weekly: "Wekelijks",
+  biweekly: "Eens per 2 weken",
+  monthly: "Maandelijks",
+};
+const repeatOf = (event) => event.repeat ?? (event.weekly ? "weekly" : "once");
+const recurring = (event) => repeatOf(event) !== "once";
+const monthChoices = (start) => {
+  const day = Number(start.slice(8));
+  const name = WEEKDAY_NAMES[weekday(start)];
+  const choices = { date: `De ${day}e van de maand` };
+  if (day <= 28) {
+    const ordinal = ["eerste", "tweede", "derde", "vierde"][Math.floor((day - 1) / 7)];
+    choices.weekday = `De ${ordinal} ${name}`;
+  }
+  if (addDays(start, 7) >= addMonths(start, 1)) choices.last = `De laatste ${name}`;
+  return choices;
+};
+const repeatLabel = (event) => {
+  const repeat = repeatOf(event);
+  if (repeat !== "monthly" || !event.month_start) return REPEAT_LABELS[repeat];
+  if (event.month_rule === "date") return `Maandelijks op de ${event.month_day}e`;
+  return monthChoices(event.month_start)[event.month_rule] + " van de maand";
+};
+const nextMonthDate = (start, offset, rule) => {
+  const first = addMonths(start, offset);
+  const last = addDays(addMonths(first, 1), -1);
+  if (rule === "last") return addDays(last, -((weekday(last) - weekday(start) + 7) % 7));
+  const day = Number(start.slice(8));
+  if (rule === "weekday") {
+    const week = Math.floor((day - 1) / 7);
+    return addDays(first, (weekday(start) - weekday(first) + 7) % 7 + week * 7);
+  }
+  return addDays(first, Math.min(day, Number(last.slice(8))) - 1);
+};
+
+// Controleer de wandklok in de HA-tijdzone, ook als de browser elders staat.
+const localTimestamp = (stamp, zone) => {
+  const utc = Date.parse(stamp + ":00Z") / 1000;
+  // Gebruik bij de wintertijd de eerste van de twee mogelijke tijdstippen, zoals HA.
+  const offset = wallDiff(wallAdd(stamp, -1440), wallTime(utc - 86400, zone));
+  const candidate = utc - offset * 60;
+  const local = wallTime(candidate, zone);
+  if (local === stamp) return candidate;
+  const adjusted = candidate - wallDiff(stamp, local) * 60;
+  return wallTime(adjusted, zone) === stamp ? adjusted : null;
+};
+const nextDates = (start, end, repeat, rule, until, zone) => {
+  const date = start.slice(0, 10);
+  const duration = end ? wallDiff(start, end) : 0;
+  const dates = [];
+  for (let i = 1; i <= 5 && dates.length < 3; i++) {
+    const next = repeat === "monthly"
+      ? nextMonthDate(date, i, rule)
+      : addDays(date, i * (repeat === "weekly" ? 7 : 14));
+    if (until && next > until) break;
+    const stamp = next + start.slice(10);
+    if (localTimestamp(stamp, zone) !== null && localTimestamp(wallAdd(stamp, duration), zone) !== null)
+      dates.push(next);
+  }
+  return dates;
+};
 const MAX_EXTENSION = 12 * 3600;
 
 const STYLE = `
@@ -219,8 +282,13 @@ input:disabled{opacity:.45}
 .choice label:has(input:focus-visible){outline:2px solid var(--sp-accent);outline-offset:-2px}
 .hint{font-size:.82em;color:var(--sp-muted);margin:0}
 .room-pick{display:grid;border:1px solid var(--sp-line);border-radius:10px;padding:4px 12px}
-.room-pick label{display:grid;grid-template-columns:auto 1fr 5.5em auto;align-items:center;gap:10px;padding:5px 0;cursor:pointer}
-.room-pick label+label{border-top:1px solid var(--sp-line)}
+.room-option{display:grid;grid-template-columns:minmax(0,1fr) 5em auto;align-items:center;gap:6px 8px;padding:6px 0}
+.room-option+.room-option{border-top:1px solid var(--sp-line)}
+.room-option label{display:flex;align-items:center;gap:8px;cursor:pointer;overflow-wrap:anywhere}
+.room-extra{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:4px 8px;flex-wrap:wrap;padding:0 0 2px 26px;font-size:.88em;color:var(--sp-muted)}
+.room-extra input{width:5em;font-variant-numeric:tabular-nums}
+.room-extra output{margin-left:auto;color:var(--sp-text);font-variant-numeric:tabular-nums}
+@media(max-width:420px){.room-extra{padding-left:0}}
 .room-pick input[type=checkbox]{width:18px;height:18px;margin:0}
 .room-pick input[type=number]{padding:.35em .5em}
 .check{margin:0 auto 0 0;font-size:.88em;flex:1 1 220px;min-width:0}
@@ -259,8 +327,10 @@ class ScoutingPlanner extends HTMLElement {
     root.addEventListener("change", (ev) => this.onChange(ev));
     root.addEventListener("input", (ev) => {
       const form = ev.target.form;
-      if (form?.dataset.form === "booking" && !["checkbox", "radio"].includes(ev.target.type))
+      if (form?.dataset.form === "booking" && !["checkbox", "radio"].includes(ev.target.type)) {
+        if (ev.target.name === "end" || ev.target.name.startsWith("extra_")) this.syncRoomEnds(form);
         this.scheduleCheck(form);
+      }
     });
     this.resizer = new ResizeObserver(([entry]) => {
       const narrow = entry.contentRect.width < 560;
@@ -347,9 +417,12 @@ class ScoutingPlanner extends HTMLElement {
       this.refresh();
       return;
     }
+    const switched = typeof msg.control === "boolean" && this.data.control !== msg.control;
+    if (switched) this.data.control = msg.control;
     this.data.status = msg.status;
+    if (switched || this.dlg?.mode === "detail") this.syncDialog();
     const active = this.shadowRoot.activeElement;
-    if (!active || !this.body.contains(active)) this.renderBody();
+    if (switched || !active || !this.body.contains(active)) this.renderBody();
   }
 
   today() {
@@ -472,6 +545,12 @@ class ScoutingPlanner extends HTMLElement {
     return Math.max(...Object.values(e.ends));
   }
 
+  roomsOnDay(e, visible, date) {
+    return Object.keys(e.rooms)
+      .filter((r) => visible.has(r) && this.onDay(e, e.ends[r], date))
+      .sort((a, b) => e.ends[b] - e.ends[a]);
+  }
+
   // Dagen waarop een boeking in week, maand en agenda staat. Een korte nacht
   // (bijvoorbeeld 17:00–00:30) blijft bij de eerste dag.
   span(e, end) {
@@ -503,7 +582,8 @@ class ScoutingPlanner extends HTMLElement {
     const where = Object.keys(e.rooms)
       .map((r) => this.data.rooms[r]?.name)
       .join(", ");
-    return html`<button type="button" class="chip ${e.kind} ${live ? "live" : ""} ${extra}" style="${style}" data-action="detail" data-id="${e.id}" data-key="${e.key}" data-room="${room || ""}" title="${text} ${e.title} · ${where}${e.weekly ? " · wekelijks" : ""}"><span class="time">${text}</span> <span class="what">${e.title}</span>${e.weekly ? html`<span class="rep" aria-label="wekelijks">↻</span>` : ""}</button>`;
+    const repetition = recurring(e) ? repeatLabel(e) : "";
+    return html`<button type="button" class="chip ${e.kind} ${live ? "live" : ""} ${extra}" style="${style}" data-action="detail" data-id="${e.id}" data-key="${e.key}" data-room="${room || ""}" title="${text} ${e.title} · ${where}${repetition ? " · " + repetition : ""}"><span class="time">${text}</span> <span class="what">${e.title}</span>${repetition ? html`<span class="rep" aria-label="${repetition}">↻</span>` : ""}</button>`;
   }
 
   roomHead(r, room) {
@@ -511,7 +591,7 @@ class ScoutingPlanner extends HTMLElement {
     if (room.archived) return html`<span class="rname">${room.name}</span><span class="rstat">buiten gebruik</span>`;
     return html`<span class="rname">${room.name}</span>${
       st
-        ? html`<span class="rstat ${st.mode}" title="${st.error || ""}"><span class="dot"></span>${degrees(st.target)} · ${st.mode}${st.error ? html` <span class="warn" aria-label="${st.error}">⚠</span>` : ""}</span>`
+        ? html`<span class="rstat ${st.mode}" title="${[st.error, st.warning, st.actual != null ? "Thermostaat " + degrees(st.actual) : ""].filter(Boolean).join(" · ")}"><span class="dot"></span>${degrees(st.target)} · ${st.mode}${st.error || st.warning ? html` <span class="warn" aria-label="${st.error || st.warning}">⚠</span>` : ""}</span>`
         : ""
     }`;
   }
@@ -533,6 +613,14 @@ class ScoutingPlanner extends HTMLElement {
     this.body.innerHTML = flat(
       html`${content}${this.data.control ? "" : html`<p class="footnote muted">Simulatie: de planner berekent doeltemperaturen maar stuurt geen thermostaten aan.</p>`}`,
     );
+    for (const [id, st] of Object.entries(this.data.status || {})) {
+      if (!st.error && !st.warning) continue;
+      const notice = document.createElement("p");
+      notice.className = "footnote warn";
+      notice.textContent = [this.data.rooms[id]?.name, st.error, st.warning,
+        st.actual != null ? "Thermostaat " + degrees(st.actual) : ""].filter(Boolean).join(" · ");
+      this.body.append(notice);
+    }
     const next = this.body.querySelector(".wrap");
     if (next && scroll) [next.scrollLeft, next.scrollTop] = scroll;
   }
@@ -622,16 +710,15 @@ class ScoutingPlanner extends HTMLElement {
     const today = this.today();
     const compact = this.narrow;
     return html`<div class="month ${compact ? "compact" : ""}"><div class="mhead">${WEEKDAYS.map((w) => html`<span>${w}</span>`)}</div><div class="mgrid">${dates.map((d) => {
-      const list = this.data.events.filter(
-        (e) => Object.keys(e.rooms).some((r) => visible.has(r)) && this.onDay(e, this.lastEnd(e), d),
-      );
+      const list = this.data.events.map((e) => ({ e, room: this.roomsOnDay(e, visible, d)[0] }))
+        .filter(({ room }) => room);
       const limit = 3;
       const shown = list.length > limit + 1 ? list.slice(0, limit) : list;
       return html`<div class="mcell ${d.slice(0, 7) !== month ? "other" : ""} ${d === today ? "today" : ""}" data-action="openDay" data-date="${d}"><button type="button" class="mday" data-action="openDay" data-date="${d}" aria-label="${longDay(d)}${list.length ? `, ${list.length} boekingen` : ""}">${Number(d.slice(8))}</button>${
         compact
-          ? html`<span class="dots">${list.slice(0, 4).map((e) => html`<i class="${e.kind}"></i>`)}</span>`
-          : html`${shown.map((e) =>
-              this.chip(e, Object.keys(e.rooms).find((r) => visible.has(r)), this.timeText(e, this.lastEnd(e), d, true), "mini", "", d),
+          ? html`<span class="dots">${list.slice(0, 4).map(({ e }) => html`<i class="${e.kind}"></i>`)}</span>`
+          : html`${shown.map(({ e, room }) =>
+              this.chip(e, room, this.timeText(e, e.ends[room], d, true), "mini", "", d),
             )}${list.length > shown.length ? html`<button type="button" class="more" data-action="openDay" data-date="${d}">+${list.length - shown.length} meer</button>` : ""}`
       }</div>`;
     })}</div></div>`;
@@ -642,18 +729,22 @@ class ScoutingPlanner extends HTMLElement {
     if (!visible.size) return this.noRooms();
     const today = this.today();
     return html`<ol class="agenda">${dates.map((d) => {
-      const list = this.data.events.filter(
-        (e) => Object.keys(e.rooms).some((r) => visible.has(r)) && this.onDay(e, this.lastEnd(e), d),
-      );
+      const list = this.data.events.map((e) => ({ e, rooms: this.roomsOnDay(e, visible, d) }))
+        .filter(({ rooms }) => rooms.length);
       const past = d < today;
       // Lege dagen uit het verleden houden vandaag niet langer onderaan het scherm.
       if (past && !list.length && dates.length > 1) return "";
       return html`<li class="aday"><h3><button type="button" class="dayhead" data-action="openDay" data-date="${d}">${cap(longDay(d))}</button>${d === today ? html`<span class="badge">vandaag</span>` : ""}</h3>${
         list.length
-          ? list.map((e) => {
-              const rooms = Object.keys(e.rooms).filter((r) => visible.has(r));
-              const live = d === today && e.start <= this.now() && this.now() < this.lastEnd(e);
-              return html`<button type="button" class="chip arow ${e.kind} ${live ? "live" : ""}" data-action="detail" data-id="${e.id}" data-key="${e.key}" data-room="${rooms[0]}"><span class="time">${this.timeText(e, this.lastEnd(e), d)}</span><span class="what">${e.title}${e.weekly ? " ↻" : ""}</span><span class="where">${rooms.map((r) => this.data.rooms[r].name).join(" · ")}</span></button>`;
+          ? list.map(({ e, rooms }) => {
+              const end = e.ends[rooms[0]];
+              const live = d === today && e.start <= this.now() && this.now() < end;
+              const different = rooms.some((r) => e.ends[r] !== end);
+              const where = rooms.map((r) => {
+                const name = this.data.rooms[r].name;
+                return different ? `${name} tot ${this.local(e.ends[r]).slice(11)}` : name;
+              });
+              return html`<button type="button" class="chip arow ${e.kind} ${live ? "live" : ""}" data-action="detail" data-id="${e.id}" data-key="${e.key}" data-room="${rooms[0]}"><span class="time">${this.timeText(e, end, d)}</span><span class="what">${e.title}${recurring(e) ? " ↻" : ""}</span><span class="where">${where.join(" · ")}</span></button>`;
             })
           : html`<p class="empty muted">Geen boekingen</p>`
       }${past ? "" : html`<button type="button" class="add-row" data-action="slot" data-date="${d}" data-room="">+ Boeking toevoegen</button>`}</li>`;
@@ -720,12 +811,12 @@ class ScoutingPlanner extends HTMLElement {
         return this.openDialog(s.back);
       case "edit": {
         const e = this.find(s);
-        if (e.weekly) return this.openDialog({ mode: "scope", purpose: "edit", id: e.id, key: e.key, back: s });
+        if (recurring(e)) return this.openDialog({ mode: "scope", purpose: "edit", id: e.id, key: e.key, rev: e.rev, back: s });
         return this.openDialog({ mode: "booking", id: e.id, key: e.key, rev: e.rev, scope: "one", back: s });
       }
       case "cancel": {
         const e = this.find(s);
-        if (e.weekly) return this.openDialog({ mode: "scope", purpose: "cancel", id: e.id, key: e.key, back: s });
+        if (recurring(e)) return this.openDialog({ mode: "scope", purpose: "cancel", id: e.id, key: e.key, rev: e.rev, back: s });
         return this.openDialog({
           mode: "confirm",
           title: "Boeking afzeggen",
@@ -776,7 +867,7 @@ class ScoutingPlanner extends HTMLElement {
       case "room-add":
         return this.openDialog({ mode: "room", back: { mode: "rooms" } });
       case "room-edit":
-        return this.openDialog({ mode: "room", id: el.dataset.room, back: { mode: "rooms" } });
+        return this.openDialog({ mode: "room", id: el.dataset.room, rev: this.data.rooms[el.dataset.room].rev, back: { mode: "rooms" } });
       case "archive": {
         const room = this.data.rooms[el.dataset.room];
         return this.openDialog({
@@ -784,7 +875,7 @@ class ScoutingPlanner extends HTMLElement {
           title: "Buiten gebruik stellen",
           text: `${room.name} buiten gebruik stellen? Eerdere boekingen blijven zichtbaar en je kunt de ruimte later herstellen.`,
           action: "archive",
-          payload: { id: el.dataset.room },
+          payload: { id: el.dataset.room, rev: room.rev },
           button: "Buiten gebruik stellen",
           done: `${room.name} staat buiten gebruik.`,
           after: { mode: "rooms" },
@@ -806,25 +897,38 @@ class ScoutingPlanner extends HTMLElement {
       return;
     }
     const form = t.form;
+    if (form?.dataset.form === "room" && t.name === "climate") {
+      const field = form.elements.idle;
+      Object.assign(field, this.temperatureRange(t.value));
+      const confirm = form.elements.handover;
+      if (confirm) {
+        confirm.closest("label").hidden = confirm.disabled = confirm.value === t.value;
+        confirm.checked = false;
+      }
+    }
     if (form?.dataset.form !== "booking") return;
     if (t.name === "kind" && !this.dlg.id && !this.dlg.touchedRepeat) {
-      form.querySelector(`[name=repeat][value=${t.value === "opkomst" ? "weekly" : "once"}]`).checked = true;
-      this.syncRepeat(form);
+      form.elements.repeat.value = t.value === "opkomst" ? "weekly" : "once";
     }
     if (t.name === "repeat") {
       this.dlg.touchedRepeat = true;
-      this.syncRepeat(form);
     }
     if (t.name === "room") {
       const goal = form.elements["goal_" + t.value];
       goal.disabled = !t.checked;
-      if (t.checked) goal.select();
+      const extra = form.elements["extra_" + t.value];
+      extra.disabled = !t.checked;
+      extra.closest(".room-extra").hidden = !t.checked;
     }
-    if (t.name === "start" && t.value) form.elements.end.value = wallAdd(t.value, Number(form.dataset.duration) || 120);
+    if (t.name === "start" && t.value) {
+      form.elements.end.value = wallAdd(t.value, Number(form.dataset.duration) || 120);
+    }
     if (t.name === "end" && t.value && form.elements.start.value) {
       const minutes = wallDiff(form.elements.start.value, t.value);
       if (minutes > 0) form.dataset.duration = minutes;
     }
+    if (["kind", "repeat", "month_rule", "start", "end", "until"].includes(t.name)) this.syncRepeat(form);
+    if (["room", "start", "end"].includes(t.name)) this.syncRoomEnds(form);
     this.syncEndHint(form);
     this.scheduleCheck(form);
   }
@@ -940,6 +1044,7 @@ class ScoutingPlanner extends HTMLElement {
     if (this.dlg.mode === "booking") {
       const form = this.dialog.querySelector("form");
       this.syncRepeat(form);
+      this.syncRoomEnds(form);
       this.syncEndHint(form);
       this.scheduleCheck(form);
     }
@@ -952,9 +1057,10 @@ class ScoutingPlanner extends HTMLElement {
 
   whenText(e) {
     const s = this.local(e.start);
-    const t = this.local(e.end);
+    const end = this.lastEnd(e);
+    const t = this.local(end);
     const startDay = s.slice(0, 10);
-    if (startDay === this.local(e.end - 1).slice(0, 10) || this.span(e, e.end)[1] === startDay)
+    if (startDay === this.local(end - 1).slice(0, 10) || this.span(e, end)[1] === startDay)
       return `${cap(longDay(startDay))} · ${s.slice(11)}–${t.slice(11)}`;
     return `${cap(shortDay(startDay))} ${s.slice(11)} – ${shortDay(t.slice(0, 10))} ${t.slice(11)}`;
   }
@@ -966,22 +1072,23 @@ class ScoutingPlanner extends HTMLElement {
       return this.frame({ title: "Boeking", body: html`<p>Deze boeking staat niet meer in de planning.</p>`, foot: close });
     const now = this.now();
     const startDay = this.local(e.start).slice(0, 10);
-    const repeat = e.weekly
-      ? `Elke ${WEEKDAY_NAMES[weekday(startDay)]}${e.until ? " t/m " + dayText(e.until, { day: "numeric", month: "long", year: "numeric" }) : ""}`
-      : "Eenmalig";
+    const frequency = repeatOf(e);
+    const repeat = (frequency === "weekly" ? `Elke ${WEEKDAY_NAMES[weekday(startDay)]}` : repeatLabel(e)) +
+      (e.until ? " t/m " + dayText(e.until, { day: "numeric", month: "long", year: "numeric" }) : "");
     const rooms = Object.entries(e.rooms).map(([r, goal]) => {
       const end = e.ends[r];
       const active = e.start <= now && now < end;
       const endText = this.local(end).slice(0, 10) === startDay ? this.local(end).slice(11) : `${shortDay(this.local(end).slice(0, 10))} ${this.local(end).slice(11)}`;
-      const note = end > e.end ? " (verlengd)" : end < e.end ? " (vrijgegeven)" : "";
-      const limit = end + 1800 - e.end > MAX_EXTENSION;
+      const planned = e.planned_ends?.[r] ?? e.end;
+      const note = end > planned ? " (verlengd)" : end < planned ? " (vrijgegeven)" : "";
+      const limit = end + 1800 - planned > MAX_EXTENSION;
       return html`<li><div class="info"><strong>${this.data.rooms[r]?.name ?? r}</strong><span class="muted">${degrees(goal)} · tot ${endText}${note}</span></div>${
         active
           ? html`<div class="row-actions"><button type="button" class="btn" data-action="extend" data-room="${r}" ${limit ? "disabled" : ""} title="${limit ? "Maximaal 12 uur verlengen" : `Verleng tot ${this.local(end + 1800).slice(11)}`}">+30 min</button><button type="button" class="btn danger" data-action="release" data-room="${r}">Vrijgeven</button></div>`
           : ""
       }</li>`;
     });
-    const future = e.start >= now;
+    const future = e.start > now;
     const past = this.lastEnd(e) <= now;
     const foot = future
       ? html`<button type="button" class="btn danger" data-action="cancel">Afzeggen…</button><span class="spacer"></span>${close}<button type="button" class="btn primary" data-action="edit" autofocus>Wijzigen…</button>`
@@ -989,7 +1096,7 @@ class ScoutingPlanner extends HTMLElement {
     return this.frame({
       title: e.title,
       pill: html`<span class="pill ${e.kind}">${e.kind === "verhuur" ? "Verhuur" : "Opkomst"}</span>`,
-      body: html`<dl class="meta"><dt>Wanneer</dt><dd>${this.whenText(e)}</dd><dt>Herhaling</dt><dd>${repeat}</dd><dt>Gebruik</dt><dd>${e.shared ? "Delen toegestaan" : "Exclusief"}</dd>${e.owner_name ? html`<dt>Aangemaakt door</dt><dd>${e.owner_name}</dd>` : ""}</dl><h3 class="section">Ruimtes</h3><ul class="rooms-list">${rooms}</ul>`,
+      body: html`${!this.data.control && !future && !past ? html`<p class="hint">Simulatie · verlengen en vrijgeven veranderen alleen de planning.</p>` : ""}<dl class="meta"><dt>Wanneer</dt><dd>${this.whenText(e)}</dd><dt>Herhaling</dt><dd>${repeat}</dd>${e.owner_name ? html`<dt>Aangemaakt door</dt><dd>${e.owner_name}</dd>` : ""}</dl><h3 class="section">Ruimtes</h3><ul class="rooms-list">${rooms}</ul>`,
       foot,
     });
   }
@@ -1001,12 +1108,12 @@ class ScoutingPlanner extends HTMLElement {
     const edit = s.purpose === "edit";
     const options = edit
       ? [
-          ["one", `Alleen ${day}`, "De andere weken blijven zoals ze zijn."],
-          ["future", `${cap(day)} en volgende weken`, "Eerdere weken en losse uitzonderingen blijven behouden."],
+          ["one", `Alleen ${day}`, "De overige boekingen in de reeks blijven staan."],
+          ["future", `${cap(day)} en volgende boekingen`, "Eerdere boekingen en losse uitzonderingen blijven behouden."],
         ]
       : [
-          ["one", `Alleen ${day} afzeggen`, "De reeks gaat de week erna gewoon door."],
-          ["future", `Reeks vanaf ${day} stoppen`, "Deze en alle volgende weken vervallen."],
+          ["one", `Alleen ${day} afzeggen`, "De volgende boekingen in de reeks blijven staan."],
+          ["future", `Reeks vanaf ${day} stoppen`, "Deze en alle volgende boekingen in de reeks vervallen."],
         ];
     return this.frame({
       title: edit ? `‘${e.title}’ wijzigen` : `‘${e.title}’ afzeggen`,
@@ -1022,9 +1129,10 @@ class ScoutingPlanner extends HTMLElement {
   async chooseScope(form) {
     const s = this.dlg;
     const e = this.find(s);
+    if (!e || s.rev !== e.rev) return this.alert("De reeks is gewijzigd. Open de boeking opnieuw.", "warn");
     const scope = new FormData(form).get("scope");
     if (s.purpose === "edit") return this.openDialog({ mode: "booking", id: e.id, key: e.key, rev: e.rev, scope, back: s.back });
-    await this.busy(() => this.mutate("cancel", { id: e.id, key: e.key, scope, rev: e.rev }));
+    await this.busy(() => this.mutate("cancel", { id: e.id, key: e.key, scope, rev: s.rev }));
     this.closeDialog();
     this.toast(scope === "future" ? "Reeks gestopt." : "Opkomst afgezegd.");
   }
@@ -1035,6 +1143,12 @@ class ScoutingPlanner extends HTMLElement {
       body: html`<p>${s.text}</p>`,
       foot: html`<button type="button" class="btn" data-action="back">Terug</button><button type="button" class="btn primary danger" data-action="confirm" autofocus>${s.button}</button>`,
     });
+  }
+
+  temperatureRange(entity) {
+    const attrs = this._hass.states?.[entity]?.attributes || {};
+    return { min: Math.max(5, attrs.min_temp ?? 5), max: Math.min(30, attrs.max_temp ?? 30),
+             step: attrs.target_temp_step || 0.5 };
   }
 
   bookingView(s) {
@@ -1054,10 +1168,17 @@ class ScoutingPlanner extends HTMLElement {
       html`<div class="choice" role="radiogroup">${options.map(
         ([v, label]) => html`<label><input type="radio" name="${name}" value="${v}" ${v === value ? "checked" : ""}>${label}</label>`,
       )}</div>`;
-    const weekly = e ? e.weekly : kind === "opkomst";
+    const preset = kind === "opkomst" ? "weekly" : "once";
     const repeat = !e
-      ? html`<div class="field"><span>Herhaling</span>${choice("repeat", [["once", "Eenmalig"], ["weekly", "Wekelijks"]], weekly ? "weekly" : "once")}</div>
-<label class="field until-field"><span>Laatste datum (optioneel)</span><input type="date" name="until"></label>`
+      ? html`<div class="field">
+<label class="field"><span>Herhaling</span><select name="repeat" aria-describedby="sp-next-dates">${Object.entries(REPEAT_LABELS).map(
+          ([value, label]) => html`<option value="${value}" ${value === preset ? "selected" : ""}>${label}</option>`,
+        )}</select></label>
+<label class="field month-field" hidden><span>Maandelijks op</span><select name="month_rule" aria-describedby="sp-next-dates"></select></label>
+<small class="hint" id="sp-next-dates" aria-live="polite" hidden></small>
+<small class="hint" id="sp-repeat-hint" hidden>In kortere maanden valt de boeking op de laatste dag van de maand.</small>
+</div>
+<label class="field until-field"><span>Laatste datum (optioneel)</span><input type="date" name="until" min="${start.slice(0, 10)}"></label>`
       : s.scope === "future"
         ? html`<label class="field"><span>Laatste datum van de reeks (leeg = geen einde)</span><input type="date" name="until" value="${e.until || ""}" min="${start.slice(0, 10)}"></label>`
         : "";
@@ -1065,30 +1186,79 @@ class ScoutingPlanner extends HTMLElement {
       title,
       form: `data-form="booking" data-duration="${wallDiff(start, end)}"`,
       body: html`<div class="fields">
-<label class="field"><span>Naam van de activiteit</span><input name="title" required maxlength="100" value="${e?.title ?? ""}" placeholder="Bijvoorbeeld Welpen of Verjaardag" autofocus></label>
+<label class="field"><span>Naam van de activiteit</span><input name="title" required maxlength="100" value="${e?.title ?? ""}" placeholder="Welpen of Verhuur externe scouting" autofocus></label>
 <div class="field"><span>Soort</span>${choice("kind", [["opkomst", "Opkomst"], ["verhuur", "Verhuur"]], kind)}</div>
 <div class="pair"><label class="field"><span>Begin</span><input type="datetime-local" name="start" required value="${start}"></label>
 <label class="field"><span>Einde</span><input type="datetime-local" name="end" required value="${end}"></label></div>
 <p class="hint end-hint" hidden></p>
 ${repeat}
-<div class="field"><span class="legend">Ruimtes en temperatuur</span><div class="room-pick">${
+<div class="field"><span class="legend">Ruimtes, temperatuur en extra tijd</span><div class="room-pick">${
         rooms.length
-          ? rooms.map(
-              ([id, r]) =>
-                html`<label><input type="checkbox" name="room" value="${id}" ${id in goals ? "checked" : ""}><span>${r.name}</span><input type="number" name="goal_${id}" value="${goals[id] ?? 18}" min="5" max="30" step="0.5" aria-label="Temperatuur ${r.name}" ${id in goals ? "" : "disabled"}><span class="muted">°C</span></label>`,
-            )
+          ? rooms.map(([id, r]) => {
+              const selected = id in goals;
+              const { min, max, step } = this.temperatureRange(r.climate);
+              return html`<div class="room-option">
+<label><input type="checkbox" name="room" value="${id}" ${selected ? "checked" : ""}>${r.name}</label>
+<input type="number" name="goal_${id}" value="${goals[id] ?? Math.max(min, Math.min(max, 18))}" min="${min}" max="${max}" step="${step}" required aria-label="Temperatuur ${r.name}" ${selected ? "" : "disabled"}><span class="muted">°C</span>
+<div class="room-extra" ${selected ? "" : "hidden"}>
+<label>Extra tijd <input type="number" inputmode="numeric" name="extra_${id}" value="${e?.extra_minutes?.[id] ?? ""}" placeholder="0" min="0" max="720" step="1" aria-label="Extra tijd ${r.name} in minuten" ${selected ? "" : "disabled"}> min</label>
+<output aria-label="Eindtijd ${r.name}"></output>
+</div></div>`;
+            })
           : html`<p class="muted">Voeg eerst een ruimte toe.</p>`
       }</div></div>
-<div class="field"><span>Gebruik</span>${choice("shared", [["no", "Exclusief"], ["yes", "Delen toegestaan"]], e?.shared ? "yes" : "no")}
-<p class="hint">Bij delen mag een andere gedeelde boeking tegelijk in dezelfde ruimte. Tijdens de overlap blijft de thermostaat staan zoals hij staat. Daarna geldt de temperatuur van de boeking die doorloopt.</p></div>
 </div>`,
       foot: html`<p class="check" aria-live="polite"></p>${s.back ? html`<button type="button" class="btn" data-action="back">Terug</button>` : html`<button type="button" class="btn" data-action="close">Annuleren</button>`}<button type="submit" class="btn primary">Opslaan</button>`,
     });
   }
 
   syncRepeat(form) {
-    const field = form.querySelector(".until-field");
-    if (field) field.hidden = form.elements.repeat.value !== "weekly";
+    const { start, end, until, repeat, month_rule: rule } = form.elements;
+    const date = start.value.slice(0, 10);
+    if (until) until.min = date;
+    if (!repeat) return;
+    const once = repeat.value === "once";
+    const monthly = repeat.value === "monthly" && !!date;
+    form.querySelector(".until-field").hidden = once;
+    until.disabled = once;
+    form.querySelector(".month-field").hidden = !monthly;
+    rule.disabled = !monthly;
+    if (monthly && rule.dataset.date !== date) {
+      const previous = rule.value;
+      const choices = monthChoices(date);
+      rule.replaceChildren(...Object.entries(choices).map(([key, label]) => new Option(label, key)));
+      if (previous in choices) rule.value = previous;
+      else if (previous) rule.value = "weekday" in choices ? "weekday" : "last";
+      rule.dataset.date = date;
+    }
+    form.querySelector("#sp-repeat-hint").hidden = !monthly || rule.value !== "date" || Number(date.slice(8)) <= 28;
+    const preview = form.querySelector("#sp-next-dates");
+    preview.hidden = once || !date;
+    if (preview.hidden) return;
+    const dates = nextDates(start.value, end.value, repeat.value, rule.value, until.value, this.data.timezone);
+    const formatted = dates.map((d) => {
+      const year = d.slice(0, 4) === date.slice(0, 4) ? "" : " " + d.slice(0, 4);
+      return (shortDay(d) + year).replaceAll(" ", "\u00a0");
+    });
+    preview.textContent = dates.length ? "Hierna · " + formatted.join(" · ") : "Geen herhalingen vóór of op de laatste datum.";
+  }
+
+  syncRoomEnds(form) {
+    const end = form.elements.end.value;
+    const start = form.elements.start.value.slice(0, 10);
+    const base = end ? localTimestamp(end, this.data.timezone) : null;
+    for (const row of form.querySelectorAll(".room-extra:not([hidden])")) {
+      const input = row.querySelector("input");
+      const output = row.querySelector("output");
+      if (base === null || !input.validity.valid) {
+        output.value = "";
+        continue;
+      }
+      const until = this.local(base + Number(input.value) * 60);
+      const date = until.slice(0, 10);
+      const day = date === start ? "" : shortDay(date) + " ";
+      output.value = `tot ${day}${until.slice(11)}`;
+    }
   }
 
   syncEndHint(form) {
@@ -1103,17 +1273,21 @@ ${repeat}
   bookingPayload(form) {
     const f = new FormData(form);
     const s = this.dlg;
+    const rooms = f.getAll("room");
     const p = {
       title: String(f.get("title") || "").trim(),
       kind: f.get("kind"),
       start: f.get("start"),
       end: f.get("end"),
-      rooms: Object.fromEntries(f.getAll("room").map((id) => [id, Number(f.get("goal_" + id))])),
-      shared: f.get("shared") === "yes",
+      rooms: Object.fromEntries(rooms.map((id) => [id, Number(f.get("goal_" + id))])),
+      extra_minutes: Object.fromEntries(rooms
+        .map((id) => [id, Number(f.get("extra_" + id))])
+        .filter(([, minutes]) => minutes !== 0)),
     };
     if (!s.id) {
-      p.weekly = f.get("repeat") === "weekly";
-      p.until = p.weekly ? f.get("until") || null : null;
+      p.repeat = f.get("repeat");
+      if (p.repeat === "monthly") p.month_rule = f.get("month_rule");
+      p.until = p.repeat !== "once" ? f.get("until") || null : null;
     } else {
       Object.assign(p, { id: s.id, key: s.key, scope: s.scope, rev: s.rev });
       if (s.scope === "future") p.until = f.get("until") || null;
@@ -1138,12 +1312,10 @@ ${repeat}
       return;
     }
     try {
-      const result = await this.mutate(p.id ? "edit" : "create", { ...p, title: p.title || "Controle" }, true);
+      await this.mutate(p.id ? "edit" : "create", { ...p, title: p.title || "Controle" }, true);
       if (seq !== this.checkSeq) return;
       out.className = "check ok";
-      out.textContent = result.shared_rooms.length
-        ? `Past in de planning. Gedeeld gebruik in ${result.shared_rooms.join(", ")}.`
-        : "Past in de planning.";
+      out.textContent = "Past in de planning.";
     } catch (err) {
       if (seq !== this.checkSeq) return;
       out.className = "check warn";
@@ -1160,8 +1332,18 @@ ${repeat}
       if (err?.code !== "stale") throw err;
       await this.refresh();
       const fresh = this.find(p);
-      if (fresh) this.dlg.rev = fresh.rev;
-      return this.alert(`${message(err)} Controleer je invoer en klik nogmaals op Opslaan.`, "warn");
+      if (!fresh) return this.alert("De boeking is verplaatst of vervallen. Open de planning opnieuw.", "warn");
+      const values = Object.entries(fresh.rooms).map(([id, goal]) =>
+        `${this.data.rooms[id]?.name} ${degrees(goal)} tot ${this.local(fresh.ends[id]).slice(11)}`);
+      this.alert(`${message(err)} Actueel: ${fresh.title} · ${this.whenText(fresh)} · ${values.join(", ")}.`, "warn");
+      const reload = document.createElement("button");
+      reload.type = "button";
+      reload.className = "btn";
+      reload.textContent = "Mijn invoer verwerpen en opnieuw laden";
+      reload.onclick = () => this.openDialog({ ...this.dlg, rev: fresh.rev });
+      this.dialog.querySelector(".dlg-alert").append(" ", reload);
+      form.querySelector('[type="submit"]').disabled = true;
+      return;
     }
     this.closeDialog();
     const date = p.start.slice(0, 10);
@@ -1196,6 +1378,7 @@ ${archived.length ? html`<h3 class="section">Buiten gebruik</h3><ul class="rooms
 
   roomView(s) {
     const r = s.id ? this.data.rooms[s.id] : { name: "", idle: 14, preheat: 0, climate: "" };
+    const { min, max, step } = this.temperatureRange(r.climate);
     const linked = Object.fromEntries(
       Object.entries(this.data.rooms)
         .filter(([id, room]) => id !== s.id && !room.archived && room.climate)
@@ -1210,12 +1393,13 @@ ${archived.length ? html`<h3 class="section">Buiten gebruik</h3><ul class="rooms
       form: 'data-form="room"',
       body: html`<div class="fields">
 <label class="field"><span>Naam</span><input name="name" required maxlength="100" value="${r.name}" autofocus></label>
-<div class="pair"><label class="field"><span>Basistemperatuur (°C)</span><input type="number" name="idle" min="5" max="30" step="0.5" required value="${r.idle}"></label>
+<div class="pair"><label class="field"><span>Basistemperatuur (°C)</span><input type="number" name="idle" min="${min}" max="${max}" step="${step}" required value="${r.idle}"></label>
 <label class="field"><span>Voorverwarmen (minuten)</span><input type="number" name="preheat" min="0" max="360" step="5" required value="${r.preheat}"></label></div>
 <label class="field"><span>Thermostaat</span><select name="climate"><option value="">Geen thermostaat</option>${climates.map(
         (c) =>
           html`<option value="${c}" ${c === r.climate ? "selected" : ""} ${linked[c] ? "disabled" : ""}>${name(c)}${linked[c] ? ` (gekoppeld aan ${linked[c]})` : ""}</option>`,
       )}</select></label>
+${r.climate && this.data.control ? html`<label class="field" hidden><input type="checkbox" name="handover" value="${r.climate}" required disabled> Ik neem de oude thermostaat (${name(r.climate)}) zelf over. De huidige instelling blijft staan.</label>` : ""}
 <p class="hint">De basistemperatuur geldt als er geen boeking is. Met voorverwarmen zet de planner de thermostaat zoveel minuten vóór de start alvast op de temperatuur van de boeking.</p>
 </div>`,
       foot: html`<button type="button" class="btn" data-action="back">Terug</button><button type="submit" class="btn primary">${r.archived ? "Herstellen" : "Opslaan"}</button>`,
@@ -1227,6 +1411,7 @@ ${archived.length ? html`<h3 class="section">Buiten gebruik</h3><ul class="rooms
     await this.busy(() =>
       this.mutate("room", {
         id: this.dlg.id || null,
+        rev: this.dlg.rev,
         name: f.name,
         idle: Number(f.idle),
         preheat: Number(f.preheat),

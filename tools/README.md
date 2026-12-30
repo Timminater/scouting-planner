@@ -38,7 +38,7 @@ py -3.13 tools/migrate_scheduler.py activate --ha $haUrl --bestand $planFile --b
 
 Vóór de eerste schakeling maakt het script naast het plan een `*.herstel.json`-bestand. Bewaar beide bestanden lokaal. Ze bevatten configuratiegegevens, thermostaatdoelen en de voortgang. Houd Scheduler en de instellingen van de Ruimteplanner vrij van gelijktijdige wijzigingen tijdens omschakeling en herstel.
 
-Bij verbindingsverlies geeft `status` de werkelijk waargenomen stand zodra Home Assistant weer bereikbaar is. Herhaal `activate` om een onderbroken omschakeling af te maken of kies `rollback`. Als doellezing na activering faalt, probeert het script eerst de plannerbesturing uit te schakelen en daarna de betrokken originele Scheduler-schakelaars te herstellen.
+Bij verbindingsverlies geeft `status` de werkelijk waargenomen stand zodra Home Assistant weer bereikbaar is. Herhaal `activate` om een onderbroken omschakeling af te maken of kies `rollback`. Bij een fout tijdens de eerste omschakeling wacht het script op het stoppen van de plannerbesturing voordat de betrokken Scheduler-regels worden hersteld. Is de fase al `actief`, dan controleert een nieuwe `activate` alleen de toestand. Een handmatig gewijzigde thermostaat wordt gemeld en geeft geen automatische terugkeer. Gebruik daarvoor expliciet `rollback`.
 
 ## Terug naar Scheduler
 

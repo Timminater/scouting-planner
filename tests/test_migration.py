@@ -1,6 +1,7 @@
 """Regression tests for the import transaction and the cutover recovery journal."""
 
 from copy import deepcopy
+import asyncio
 from datetime import datetime, timedelta
 import importlib
 import json
@@ -207,6 +208,38 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(len(self.ha.data["series"]), 4)
         self.assertFalse(self.ha.control)
 
+    def test_activate_again_only_reports_manual_change_or_rule_drift(self):
+        self.reviewed()
+        self.migration.import_plan()
+        self.migration.activate()
+        self.ha.thermostats[HEATERS[0]] = 19.5
+        writes = list(self.ha.writes)
+        report = self.migration.activate()
+        self.assertIn(HEATERS[0], report["handmatige_controle"])
+        self.ha.rules[0]["timeslots"][0]["actions"][0]["service_data"][
+            "temperature"
+        ] = 16
+        with self.assertRaises(script.Rejected):
+            self.migration.activate()
+        self.assertEqual(self.ha.writes, writes)
+        self.assertTrue(self.ha.control)
+
+    def test_extra_time_translated_to_internal_room_id(self):
+        plan = self.reviewed()
+        item = plan["regels"]["switch.schedule_welpen"]["boekingen"][0]
+        item["extra_minutes"] = {HEATERS[0]: 45}
+        script.save(self.path, plan)
+        self.migration.import_plan()
+        room = next(
+            k for k, v in self.ha.data["rooms"].items() if v["climate"] == HEATERS[0]
+        )
+        spec = next(
+            v["spec"]
+            for v in self.ha.data["series"].values()
+            if v["spec"]["title"] == "Welpen"
+        )
+        self.assertEqual(spec["extra_minutes"], {room: 45})
+
     def test_conflict_is_atomic(self):
         plan = self.reviewed()
         row = plan["regels"]["switch.schedule_welpen"]["boekingen"]
@@ -358,7 +391,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         now = datetime(2027, 2, 2, 12, tzinfo=ZONE)
-        store = SimpleNamespace(async_save=AsyncMock(), async_delay_save=lambda *_: None)
+        store = SimpleNamespace(
+            async_save=AsyncMock(), async_delay_save=lambda *_: None
+        )
         ha_modules = {
             "homeassistant.helpers.storage": SimpleNamespace(Store=lambda *_: store),
             "homeassistant.helpers.dispatcher": SimpleNamespace(
@@ -384,6 +419,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         hass = SimpleNamespace(
             states=states,
+            async_add_executor_job=asyncio.to_thread,
             services=SimpleNamespace(async_call=AsyncMock(side_effect=call)),
             config_entries=SimpleNamespace(
                 async_update_entry=lambda entry, *, options: setattr(
@@ -470,7 +506,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await runtime.tick(now)
             self.assertEqual(
                 json.loads(runtime.status[other_room]["upcoming_json"]),
-                [{"time": "01-07 14:00-16:00", "title": "Verhuur"}],
+                [
+                    {
+                        "time": "01-07 14:00-16:00",
+                        "title": "Verhuur",
+                        "shared": False,
+                        "start": int(datetime(2027, 7, 1, 14, tzinfo=ZONE).timestamp()),
+                        "end": int(datetime(2027, 7, 1, 16, tzinfo=ZONE).timestamp()),
+                    }
+                ],
             )
 
 

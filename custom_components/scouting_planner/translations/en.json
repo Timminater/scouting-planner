@@ -1,5 +1,10 @@
 {
   "options": {
+    "error": {
+      "use_migration": "After importing Scheduler, enable control through the migration script.",
+      "scheduler_active": "Check the active Scheduler rules for these thermostats first.",
+      "check_thermostats": "Activate outside a booking. Check that the thermostats are available and set to heat or auto."
+    },
     "step": {
       "init": {
         "title": "Scouting Ruimteplanner",
